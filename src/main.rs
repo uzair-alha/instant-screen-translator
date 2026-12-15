@@ -36,6 +36,23 @@ thread_local! {
     static APP_STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
 }
 
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unknown panic payload".to_string()
+        };
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown location".to_string());
+        config::append_log("PANIC", &format!("{payload} at {location}"));
+    }));
+}
+
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -64,14 +81,33 @@ fn handle_hotkey(_hwnd: HWND) {
             .unwrap_or_default()
     });
 
-    if let Err(err) = run_translate_pipeline(&mut config) {
-        APP_STATE.with(|cell| {
-            if let Some(state) = cell.borrow().as_ref() {
-                if let Some(tray) = &state.tray {
-                    tray.show_balloon("IST Error", &err);
+    let pipeline_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_translate_pipeline(&mut config)
+    }));
+
+    match pipeline_res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            APP_STATE.with(|cell| {
+                if let Some(state) = cell.borrow().as_ref() {
+                    if let Some(tray) = &state.tray {
+                        tray.show_balloon("IST Error", &err);
+                    }
                 }
-            }
-        });
+            });
+        }
+        Err(_) => {
+            APP_STATE.with(|cell| {
+                if let Some(state) = cell.borrow().as_ref() {
+                    if let Some(tray) = &state.tray {
+                        tray.show_balloon(
+                            "IST Error",
+                            "Unexpected internal error (see crash.log)",
+                        );
+                    }
+                }
+            });
+        }
     }
 
     // Persist any language changes made on the Floating Language Pill.
@@ -141,6 +177,46 @@ fn run_translate_pipeline(config: &mut AppConfig) -> Result<(), String> {
 }
 
 fn handle_tray_menu(hwnd: HWND) {
+    let already_busy = APP_STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(state) = guard.as_mut() else {
+            return true;
+        };
+        if state.busy {
+            true
+        } else {
+            state.busy = true;
+            false
+        }
+    });
+    if already_busy {
+        return;
+    }
+
+    let menu_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle_tray_menu_inner(hwnd);
+    }));
+    if menu_res.is_err() {
+        APP_STATE.with(|cell| {
+            if let Some(state) = cell.borrow().as_ref() {
+                if let Some(tray) = &state.tray {
+                    tray.show_balloon(
+                        "IST Error",
+                        "Unexpected internal error (see crash.log)",
+                    );
+                }
+            }
+        });
+    }
+
+    APP_STATE.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            state.busy = false;
+        }
+    });
+}
+
+fn handle_tray_menu_inner(hwnd: HWND) {
     let config_snapshot = APP_STATE.with(|cell| {
         cell.borrow()
             .as_ref()
@@ -309,13 +385,19 @@ fn create_host_window() -> Result<HWND, String> {
 }
 
 fn main() {
+    install_panic_hook();
+
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
     let cfg = config::load_config();
-    let Ok(hwnd) = create_host_window() else {
-        return;
+    let hwnd = match create_host_window() {
+        Ok(h) => h,
+        Err(err) => {
+            config::append_log("STARTUP", &err);
+            return;
+        }
     };
 
     let tray = TrayIcon::new(hwnd, &cfg).ok();
@@ -335,7 +417,14 @@ fn main() {
 
     unsafe {
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            let ret = GetMessageW(&mut msg, None, 0, 0);
+            if ret.0 <= 0 {
+                if ret.0 < 0 {
+                    config::append_log("MSG_LOOP", "GetMessageW returned -1");
+                }
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

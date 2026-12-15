@@ -1,17 +1,41 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::types::AppConfig;
 
 const APP_DIR_NAME: &str = "InstantScreenTranslator";
 const CONFIG_FILE_NAME: &str = "config.json";
 
-/// Returns the default configuration file path under `%APPDATA%`.
-pub fn config_path() -> PathBuf {
+/// Returns the application data directory under `%APPDATA%`.
+pub fn app_data_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join(APP_DIR_NAME).join(CONFIG_FILE_NAME)
+    base.join(APP_DIR_NAME)
+}
+
+/// Appends a timestamped diagnostic/error line to `%APPDATA%\InstantScreenTranslator\crash.log`.
+pub fn append_log(context: &str, message: &str) {
+    let dir = app_data_dir();
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let log_path = dir.join("crash.log");
+    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) else {
+        return;
+    };
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = writeln!(file, "[{secs}] [{context}] {message}");
+}
+
+/// Returns the default configuration file path under `%APPDATA%`.
+pub fn config_path() -> PathBuf {
+    app_data_dir().join(CONFIG_FILE_NAME)
 }
 
 /// Loads `AppConfig` from `%APPDATA%`, or returns defaults if missing/invalid.

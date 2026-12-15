@@ -1,14 +1,15 @@
 use std::mem::size_of;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, PostMessageW,
-    SetForegroundWindow, TrackPopupMenu, HMENU, IDI_APPLICATION, MF_CHECKED, MF_POPUP,
+    SetForegroundWindow, TrackPopupMenu, HICON, HMENU, IDI_APPLICATION, MF_CHECKED, MF_POPUP,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
@@ -37,8 +38,7 @@ impl TrayIcon {
         let mut nid = base_nid(hwnd);
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY_ICON;
-        nid.hIcon = unsafe { LoadIconW(None, IDI_APPLICATION) }
-            .map_err(|e| format!("Failed to load tray icon: {e}"))?;
+        nid.hIcon = load_app_icon()?;
         write_wide_buf(&mut nid.szTip, &format_tooltip(config));
 
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
@@ -85,6 +85,17 @@ impl Drop for TrayIcon {
             }
             self.added = false;
         }
+    }
+}
+
+fn load_app_icon() -> Result<HICON, String> {
+    unsafe {
+        if let Ok(hmodule) = GetModuleHandleW(None) {
+            if let Ok(icon) = LoadIconW(HINSTANCE::from(hmodule), PCWSTR(1usize as *const u16)) {
+                return Ok(icon);
+            }
+        }
+        LoadIconW(None, IDI_APPLICATION).map_err(|e| format!("Failed to load tray icon: {e}"))
     }
 }
 

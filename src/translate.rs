@@ -6,9 +6,12 @@ use crate::types::{
     InPlaceTranslation, OcrLine, SourceLanguage, TranslatedLine, TranslationResult,
 };
 
-const ONLINE_TIMEOUT: Duration = Duration::from_secs(2);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
 const TRANSLATE_ENDPOINT: &str = "https://translate.googleapis.com/translate_a/single";
 const CONNECTIVITY_CHECK_URL: &str = "https://translate.googleapis.com/generate_204";
+
+static HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 /// Lazy-initialized offline dictionary. Remains `None` (0 heap bytes) until
 /// offline mode is used or an online request fails/times out.
@@ -624,16 +627,22 @@ fn translate_with_endpoint(
     }
 
     if !force_offline {
-        if let Ok((translated_text, detected_lang)) =
-            translate_online(endpoint, &cleaned, source_lang.as_translate_code(), target)
-        {
-            return Ok(TranslationResult {
-                original_text: cleaned,
-                translated_text,
-                source_language: detected_lang,
-                target_language: target.to_string(),
-                is_offline: false,
-            });
+        match translate_online(endpoint, &cleaned, source_lang.as_translate_code(), target) {
+            Ok((translated_text, detected_lang)) => {
+                return Ok(TranslationResult {
+                    original_text: cleaned,
+                    translated_text,
+                    source_language: detected_lang,
+                    target_language: target.to_string(),
+                    is_offline: false,
+                });
+            }
+            Err(err) => {
+                #[cfg(not(test))]
+                crate::config::append_log("TRANSLATE_ONLINE", &err);
+                #[cfg(test)]
+                let _ = err;
+            }
         }
     }
 
@@ -783,16 +792,22 @@ fn translate_raw_preserving_newlines(
     force_offline: bool,
 ) -> Result<TranslationResult, String> {
     if !force_offline {
-        if let Ok((translated_text, detected_lang)) =
-            translate_online(endpoint, text, source_lang.as_translate_code(), target)
-        {
-            return Ok(TranslationResult {
-                original_text: text.to_string(),
-                translated_text,
-                source_language: detected_lang,
-                target_language: target.to_string(),
-                is_offline: false,
-            });
+        match translate_online(endpoint, text, source_lang.as_translate_code(), target) {
+            Ok((translated_text, detected_lang)) => {
+                return Ok(TranslationResult {
+                    original_text: text.to_string(),
+                    translated_text,
+                    source_language: detected_lang,
+                    target_language: target.to_string(),
+                    is_offline: false,
+                });
+            }
+            Err(err) => {
+                #[cfg(not(test))]
+                crate::config::append_log("TRANSLATE_ONLINE", &err);
+                #[cfg(test)]
+                let _ = err;
+            }
         }
     }
     Ok(translate_offline(text, source_lang, target))
@@ -886,10 +901,9 @@ fn distribute_text_proportionally(text: &str, weights: &[usize]) -> Vec<String> 
     }
 }
 
-/// Checks if the online translation endpoint is reachable within 2 seconds.
+/// Checks if the online translation endpoint is reachable within 5 seconds.
 pub fn check_online_connection() -> bool {
-    let agent = build_http_agent(ONLINE_TIMEOUT);
-    match agent
+    match http_agent()
         .get(CONNECTIVITY_CHECK_URL)
         .header("User-Agent", "Mozilla/5.0")
         .call()
@@ -899,11 +913,14 @@ pub fn check_online_connection() -> bool {
     }
 }
 
-fn build_http_agent(timeout: Duration) -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .build();
-    ureq::Agent::new_with_config(config)
+fn http_agent() -> &'static ureq::Agent {
+    HTTP_AGENT.get_or_init(|| {
+        let config = ureq::Agent::config_builder()
+            .timeout_connect(Some(CONNECT_TIMEOUT))
+            .timeout_global(Some(ONLINE_TIMEOUT))
+            .build();
+        ureq::Agent::new_with_config(config)
+    })
 }
 
 fn translate_online(
@@ -912,8 +929,7 @@ fn translate_online(
     source_code: &str,
     target_code: &str,
 ) -> Result<(String, Option<String>), String> {
-    let agent = build_http_agent(ONLINE_TIMEOUT);
-    let mut response = agent
+    let mut response = http_agent()
         .get(endpoint)
         .header("User-Agent", "Mozilla/5.0")
         .query("client", "gtx")
