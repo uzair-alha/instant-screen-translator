@@ -47,6 +47,7 @@ pub enum SourceLanguage {
     Japanese,
     ChineseSimplified,
     Korean,
+    Arabic,
 }
 
 impl Default for SourceLanguage {
@@ -56,12 +57,13 @@ impl Default for SourceLanguage {
 }
 
 impl SourceLanguage {
-    pub const ALL: [SourceLanguage; 5] = [
+    pub const ALL: [SourceLanguage; 6] = [
         SourceLanguage::Auto,
         SourceLanguage::English,
         SourceLanguage::Japanese,
         SourceLanguage::ChineseSimplified,
         SourceLanguage::Korean,
+        SourceLanguage::Arabic,
     ];
 
     /// BCP-47 language tag for Windows.Media.Ocr (`None` for Auto).
@@ -72,10 +74,11 @@ impl SourceLanguage {
             Self::Japanese => Some("ja"),
             Self::ChineseSimplified => Some("zh-Hans"),
             Self::Korean => Some("ko"),
+            Self::Arabic => Some("ar"),
         }
     }
 
-    /// Language code for Google Translate (`auto`, `en`, `ja`, `zh-CN`, `ko`).
+    /// Language code for Google Translate (`auto`, `en`, `ja`, `zh-CN`, `ko`, `ar`).
     pub fn as_translate_code(self) -> &'static str {
         match self {
             Self::Auto => "auto",
@@ -83,6 +86,7 @@ impl SourceLanguage {
             Self::Japanese => "ja",
             Self::ChineseSimplified => "zh-CN",
             Self::Korean => "ko",
+            Self::Arabic => "ar",
         }
     }
 
@@ -94,6 +98,7 @@ impl SourceLanguage {
             Self::Japanese => "Japanese (JA)",
             Self::ChineseSimplified => "Chinese (ZH)",
             Self::Korean => "Korean (KO)",
+            Self::Arabic => "Arabic (AR)",
         }
     }
 
@@ -105,6 +110,7 @@ impl SourceLanguage {
             Self::Japanese => "JA",
             Self::ChineseSimplified => "ZH",
             Self::Korean => "KO",
+            Self::Arabic => "AR",
         }
     }
 }
@@ -117,6 +123,7 @@ pub enum TargetLanguage {
     Japanese,
     ChineseSimplified,
     Korean,
+    Arabic,
 }
 
 impl Default for TargetLanguage {
@@ -126,12 +133,13 @@ impl Default for TargetLanguage {
 }
 
 impl TargetLanguage {
-    pub const ALL: [TargetLanguage; 5] = [
+    pub const ALL: [TargetLanguage; 6] = [
         TargetLanguage::Indonesian,
         TargetLanguage::English,
         TargetLanguage::Japanese,
         TargetLanguage::ChineseSimplified,
         TargetLanguage::Korean,
+        TargetLanguage::Arabic,
     ];
 
     pub fn as_code(self) -> &'static str {
@@ -141,6 +149,7 @@ impl TargetLanguage {
             Self::Japanese => "ja",
             Self::ChineseSimplified => "zh-CN",
             Self::Korean => "ko",
+            Self::Arabic => "ar",
         }
     }
 
@@ -150,6 +159,7 @@ impl TargetLanguage {
             "ja" => Self::Japanese,
             "zh-CN" | "zh" | "zh-Hans" => Self::ChineseSimplified,
             "ko" => Self::Korean,
+            "ar" | "ar-SA" => Self::Arabic,
             _ => Self::Indonesian,
         }
     }
@@ -161,6 +171,7 @@ impl TargetLanguage {
             Self::Japanese => "Japanese (JA)",
             Self::ChineseSimplified => "Chinese (ZH)",
             Self::Korean => "Korean (KO)",
+            Self::Arabic => "Arabic (AR)",
         }
     }
 
@@ -171,6 +182,7 @@ impl TargetLanguage {
             Self::Japanese => "JA",
             Self::ChineseSimplified => "ZH",
             Self::Korean => "KO",
+            Self::Arabic => "AR",
         }
     }
 }
@@ -203,6 +215,7 @@ pub struct RegionSelection {
 pub struct TranslationResult {
     pub original_text: String,
     pub translated_text: String,
+    pub romanization: Option<String>,
     pub source_language: Option<String>,
     pub target_language: String,
     pub is_offline: bool,
@@ -298,6 +311,7 @@ pub enum TrayCommand {
     SetTargetLanguage(String),
     SetHotkey(HotkeyConfig),
     ToggleOfflineMode,
+    ToggleStartWithWindows,
     CheckConnection,
     Exit,
 }

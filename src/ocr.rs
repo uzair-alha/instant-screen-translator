@@ -5,35 +5,16 @@ use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBit
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::{DataWriter, IBuffer};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
-use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
-struct WinRtGuard {
-    should_uninit: bool,
-}
-
-impl WinRtGuard {
-    fn init() -> Result<Self, String> {
-        unsafe {
-            match RoInitialize(RO_INIT_MULTITHREADED) {
-                Ok(()) => Ok(Self { should_uninit: true }),
-                Err(e) if e.code() == RPC_E_CHANGED_MODE => {
-                    // Thread is already initialized as STA (e.g., Win32 UI thread).
-                    Ok(Self {
-                        should_uninit: false,
-                    })
-                }
-                Err(e) => Err(format!("RoInitialize failed: {e}")),
-            }
-        }
-    }
-}
-
-impl Drop for WinRtGuard {
-    fn drop(&mut self) {
-        if self.should_uninit {
-            unsafe {
-                RoUninitialize();
-            }
+/// Ensures WinRT is initialized on the calling thread without calling `RoUninitialize()`,
+/// because `windows::core::FactoryCache` caches WinRT activation factories in process-wide statics.
+fn ensure_winrt_initialized() -> Result<(), String> {
+    unsafe {
+        match RoInitialize(RO_INIT_MULTITHREADED) {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == RPC_E_CHANGED_MODE => Ok(()),
+            Err(e) => Err(format!("RoInitialize failed: {e}")),
         }
     }
 }
@@ -66,7 +47,7 @@ pub fn recognize_text(
         ));
     }
 
-    let _winrt = WinRtGuard::init()?;
+    ensure_winrt_initialized()?;
 
     let max_dim = OcrEngine::MaxImageDimension()
         .map_err(|e| format!("Failed to query OcrEngine::MaxImageDimension: {e}"))?;
@@ -177,7 +158,7 @@ fn recognize_with_language_tag(
 
     if !supported {
         return Err(format!(
-            "Windows OCR language pack for '{tag}' is not installed"
+            "Windows OCR language pack for '{tag}' is not installed. Switch source to Auto or install it in Windows Settings."
         ));
     }
 
@@ -390,8 +371,10 @@ fn auto_language_priority(lower_tag: &str) -> u8 {
         2
     } else if lower_tag.starts_with("ko") {
         3
-    } else {
+    } else if lower_tag.starts_with("ar") {
         4
+    } else {
+        5
     }
 }
 
@@ -424,6 +407,7 @@ pub(crate) fn score_ocr_text(text: &str, lang_tag: &str) -> i32 {
     let mut has_kana = false;
     let mut has_hangul = false;
     let mut has_cjk = false;
+    let mut has_arabic = false;
     let mut ascii_alpha = 0i32;
     let mut non_ws = 0i32;
 
@@ -447,6 +431,12 @@ pub(crate) fn score_ocr_text(text: &str, lang_tag: &str) -> i32 {
         {
             has_cjk = true;
             score += 3;
+        } else if ('\u{0600}'..='\u{06FF}').contains(&ch)
+            || ('\u{0750}'..='\u{077F}').contains(&ch)
+            || ('\u{08A0}'..='\u{08FF}').contains(&ch)
+        {
+            has_arabic = true;
+            score += 4;
         } else if ch.is_ascii_alphanumeric() {
             if ch.is_ascii_alphabetic() {
                 ascii_alpha += 1;
@@ -470,6 +460,8 @@ pub(crate) fn score_ocr_text(text: &str, lang_tag: &str) -> i32 {
         score += 12;
     } else if lower_tag.starts_with("zh") && has_cjk && !has_kana {
         score += 10;
+    } else if lower_tag.starts_with("ar") && has_arabic {
+        score += 12;
     } else if lower_tag.starts_with("en") && ascii_alpha >= 2 {
         score += 8;
     }
@@ -511,6 +503,9 @@ mod tests {
 
         let en_text = "Attack Power +15";
         assert!(score_ocr_text(en_text, "en-US") > score_ocr_text(en_text, "ja"));
+
+        let ar_text = "مرحبا بكم في اللعبة";
+        assert!(score_ocr_text(ar_text, "ar") > score_ocr_text(ar_text, "en-US"));
     }
 
     #[test]

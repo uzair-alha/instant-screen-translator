@@ -25,6 +25,7 @@ const CMD_TARGET_BASE: u32 = 1050;
 const CMD_HOTKEY_BASE: u32 = 1100;
 const CMD_TOGGLE_OFFLINE: u32 = 1200;
 const CMD_CHECK_CONN: u32 = 1201;
+const CMD_TOGGLE_STARTUP: u32 = 1202;
 const CMD_EXIT: u32 = 1299;
 
 /// Manages the Windows System Tray icon lifetime.
@@ -35,6 +36,11 @@ pub struct TrayIcon {
 
 impl TrayIcon {
     pub fn new(hwnd: HWND, config: &AppConfig) -> Result<Self, String> {
+        Self::add_icon(hwnd, config)?;
+        Ok(Self { hwnd, added: true })
+    }
+
+    fn add_icon(hwnd: HWND, config: &AppConfig) -> Result<(), String> {
         let mut nid = base_nid(hwnd);
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY_ICON;
@@ -45,8 +51,28 @@ impl TrayIcon {
         if !ok {
             return Err("Shell_NotifyIconW(NIM_ADD) failed".to_string());
         }
+        Ok(())
+    }
 
-        Ok(Self { hwnd, added: true })
+    /// Re-adds the tray icon (e.g. after Windows Explorer restarts and broadcasts `TaskbarCreated`).
+    pub fn re_add(&self, config: &AppConfig) {
+        if let Err(err) = Self::add_icon(self.hwnd, config) {
+            crate::config::append_log("TRAY", &format!("re_add failed: {err}"));
+        }
+    }
+
+    /// Verifies the tray icon is still registered with the shell, re-adding it if missing.
+    pub fn ensure_present(&self, config: &AppConfig) {
+        if !self.added {
+            return;
+        }
+        let mut nid = base_nid(self.hwnd);
+        nid.uFlags = NIF_TIP;
+        write_wide_buf(&mut nid.szTip, &format_tooltip(config));
+        let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool();
+        if !ok {
+            self.re_add(config);
+        }
     }
 
     pub fn update_tooltip(&self, config: &AppConfig) {
@@ -207,12 +233,18 @@ pub fn show_context_menu(hwnd: HWND, config: &AppConfig) -> Option<TrayCommand> 
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-        // Offline Mode toggle & Connection Check
+        // Offline Mode toggle, Start with Windows, & Connection Check
         append_string_item(
             menu,
             CMD_TOGGLE_OFFLINE,
             "Offline Mode",
             config.offline_mode,
+        );
+        append_string_item(
+            menu,
+            CMD_TOGGLE_STARTUP,
+            "Start with Windows",
+            crate::startup::is_start_with_windows_enabled(),
         );
         append_string_item(menu, CMD_CHECK_CONN, "Check Connection Status", false);
 
@@ -256,6 +288,7 @@ pub fn show_context_menu(hwnd: HWND, config: &AppConfig) -> Option<TrayCommand> 
         }
         match cmd {
             CMD_TOGGLE_OFFLINE => Some(TrayCommand::ToggleOfflineMode),
+            CMD_TOGGLE_STARTUP => Some(TrayCommand::ToggleStartWithWindows),
             CMD_CHECK_CONN => Some(TrayCommand::CheckConnection),
             CMD_EXIT => Some(TrayCommand::Exit),
             _ => None,

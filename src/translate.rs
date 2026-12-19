@@ -583,6 +583,87 @@ fn capitalize_first(s: &str) -> String {
     }
 }
 
+/// Translates `text` using explicit BCP-47/Google Translate language codes (e.g. `"id"`, `"en"`).
+pub fn translate_by_codes(
+    text: &str,
+    source_code: &str,
+    target_code: &str,
+    force_offline: bool,
+) -> Result<TranslationResult, String> {
+    translate_by_codes_with_endpoint(
+        TRANSLATE_ENDPOINT,
+        text,
+        source_code,
+        target_code,
+        force_offline,
+    )
+}
+
+fn source_language_from_code(code: &str) -> SourceLanguage {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "en" => SourceLanguage::English,
+        "ja" => SourceLanguage::Japanese,
+        "zh-cn" | "zh" => SourceLanguage::ChineseSimplified,
+        "ko" => SourceLanguage::Korean,
+        "ar" | "ar-sa" => SourceLanguage::Arabic,
+        _ => SourceLanguage::Auto,
+    }
+}
+
+fn translate_by_codes_with_endpoint(
+    endpoint: &str,
+    text: &str,
+    source_code: &str,
+    target_code: &str,
+    force_offline: bool,
+) -> Result<TranslationResult, String> {
+    let trimmed = text.trim().to_string();
+    let src = if source_code.trim().is_empty() {
+        "auto"
+    } else {
+        source_code.trim()
+    };
+    let target = if target_code.trim().is_empty() {
+        "en"
+    } else {
+        target_code.trim()
+    };
+
+    if trimmed.is_empty() {
+        return Ok(TranslationResult {
+            original_text: String::new(),
+            translated_text: String::new(),
+            romanization: None,
+            source_language: None,
+            target_language: target.to_string(),
+            is_offline: force_offline,
+        });
+    }
+
+    if !force_offline {
+        match translate_online(endpoint, &trimmed, src, target) {
+            Ok((translated_text, detected_lang, romanization)) => {
+                return Ok(TranslationResult {
+                    original_text: trimmed,
+                    translated_text,
+                    romanization,
+                    source_language: detected_lang,
+                    target_language: target.to_string(),
+                    is_offline: false,
+                });
+            }
+            Err(err) => {
+                #[cfg(not(test))]
+                crate::config::append_log("TRANSLATE_ONLINE", &err);
+                #[cfg(test)]
+                let _ = err;
+            }
+        }
+    }
+
+    Ok(translate_offline(&trimmed, source_language_from_code(src), target))
+}
+
 /// Translates `text` from `source_lang` to `target_lang` (defaults to `"id"` if empty).
 /// Uses the online Google Translate endpoint with a strict 2-second timeout unless
 /// `force_offline` is true. Automatically falls back to the lazy-loaded offline
@@ -620,6 +701,7 @@ fn translate_with_endpoint(
         return Ok(TranslationResult {
             original_text: String::new(),
             translated_text: String::new(),
+            romanization: None,
             source_language: None,
             target_language: target.to_string(),
             is_offline: force_offline,
@@ -628,10 +710,11 @@ fn translate_with_endpoint(
 
     if !force_offline {
         match translate_online(endpoint, &cleaned, source_lang.as_translate_code(), target) {
-            Ok((translated_text, detected_lang)) => {
+            Ok((translated_text, detected_lang, romanization)) => {
                 return Ok(TranslationResult {
                     original_text: cleaned,
                     translated_text,
+                    romanization,
                     source_language: detected_lang,
                     target_language: target.to_string(),
                     is_offline: false,
@@ -793,10 +876,11 @@ fn translate_raw_preserving_newlines(
 ) -> Result<TranslationResult, String> {
     if !force_offline {
         match translate_online(endpoint, text, source_lang.as_translate_code(), target) {
-            Ok((translated_text, detected_lang)) => {
+            Ok((translated_text, detected_lang, romanization)) => {
                 return Ok(TranslationResult {
                     original_text: text.to_string(),
                     translated_text,
+                    romanization,
                     source_language: detected_lang,
                     target_language: target.to_string(),
                     is_offline: false,
@@ -913,29 +997,41 @@ pub fn check_online_connection() -> bool {
     }
 }
 
-fn http_agent() -> &'static ureq::Agent {
+pub(crate) fn http_agent() -> &'static ureq::Agent {
     HTTP_AGENT.get_or_init(|| {
         let config = ureq::Agent::config_builder()
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_global(Some(ONLINE_TIMEOUT))
+            .max_idle_age(Duration::from_secs(15))
             .build();
         ureq::Agent::new_with_config(config)
     })
 }
 
-fn translate_online(
+pub(crate) fn fresh_http_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_global(Some(ONLINE_TIMEOUT))
+        .max_idle_connections(0)
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+fn send_translate_request(
+    agent: &ureq::Agent,
     endpoint: &str,
     text: &str,
     source_code: &str,
     target_code: &str,
-) -> Result<(String, Option<String>), String> {
-    let mut response = http_agent()
+) -> Result<(String, Option<String>, Option<String>), String> {
+    let mut response = agent
         .get(endpoint)
         .header("User-Agent", "Mozilla/5.0")
         .query("client", "gtx")
         .query("sl", source_code)
         .query("tl", target_code)
         .query("dt", "t")
+        .query("dt", "rm")
         .query("q", text)
         .call()
         .map_err(|e| format!("HTTP request failed: {e}"))?;
@@ -948,8 +1044,23 @@ fn translate_online(
     parse_google_translate_response(&body)
 }
 
+fn translate_online(
+    endpoint: &str,
+    text: &str,
+    source_code: &str,
+    target_code: &str,
+) -> Result<(String, Option<String>, Option<String>), String> {
+    match send_translate_request(http_agent(), endpoint, text, source_code, target_code) {
+        Ok(res) => Ok(res),
+        Err(_) => send_translate_request(&fresh_http_agent(), endpoint, text, source_code, target_code),
+    }
+}
+
 /// Parses the JSON array returned by `translate.googleapis.com/translate_a/single`.
-pub fn parse_google_translate_response(json_str: &str) -> Result<(String, Option<String>), String> {
+/// Returns `(translated_text, detected_source_lang, target_romanization)`.
+pub fn parse_google_translate_response(
+    json_str: &str,
+) -> Result<(String, Option<String>, Option<String>), String> {
     let value: serde_json::Value =
         serde_json::from_str(json_str).map_err(|e| format!("Invalid JSON: {e}"))?;
 
@@ -963,13 +1074,20 @@ pub fn parse_google_translate_response(json_str: &str) -> Result<(String, Option
         .ok_or_else(|| "Missing translation segments array".to_string())?;
 
     let mut translated = String::new();
+    let mut romanization: Option<String> = None;
     for segment in sentences {
-        if let Some(part) = segment
-            .as_array()
-            .and_then(|arr| arr.first())
-            .and_then(|v| v.as_str())
-        {
+        let Some(arr) = segment.as_array() else {
+            continue;
+        };
+        if let Some(part) = arr.first().and_then(|v| v.as_str()) {
             translated.push_str(part);
+        } else if arr.first().is_none_or(|v| v.is_null()) {
+            if let Some(rm) = arr.get(2).and_then(|v| v.as_str()) {
+                let rm_trimmed = rm.trim();
+                if !rm_trimmed.is_empty() {
+                    romanization = Some(rm_trimmed.to_string());
+                }
+            }
         }
     }
 
@@ -982,7 +1100,7 @@ pub fn parse_google_translate_response(json_str: &str) -> Result<(String, Option
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    Ok((translated, detected_lang))
+    Ok((translated, detected_lang, romanization))
 }
 
 fn translate_offline(
@@ -1006,6 +1124,7 @@ fn translate_offline(
     TranslationResult {
         original_text: cleaned_text.to_string(),
         translated_text,
+        romanization: None,
         source_language: detected,
         target_language: target_lang.to_string(),
         is_offline: true,
@@ -1035,9 +1154,19 @@ mod tests {
     #[test]
     fn test_parse_google_translate_response_valid() {
         let sample = r#"[[["Halo, petualang! ","Hello, traveler! ",null,null,10],["Simpan permainan Anda.","Save your game.",null,null,10]],null,"en",null,null,null,null,[]]"#;
-        let (translated, lang) = parse_google_translate_response(sample).unwrap();
+        let (translated, lang, romanization) = parse_google_translate_response(sample).unwrap();
         assert_eq!(translated, "Halo, petualang! Simpan permainan Anda.");
         assert_eq!(lang.as_deref(), Some("en"));
+        assert_eq!(romanization, None);
+    }
+
+    #[test]
+    fn test_parse_google_translate_response_with_romanization() {
+        let sample = r#"[[["おはようございます","Good morning",null,null,10],[null,null,"Ohayōgozaimasu","Good morning"]],null,"en",null,null,null,null,[]]"#;
+        let (translated, lang, romanization) = parse_google_translate_response(sample).unwrap();
+        assert_eq!(translated, "おはようございます");
+        assert_eq!(lang.as_deref(), Some("en"));
+        assert_eq!(romanization.as_deref(), Some("Ohayōgozaimasu"));
     }
 
     #[test]
@@ -1161,5 +1290,23 @@ mod tests {
             res.full_original,
             "Game Over!\nPress any key to continue"
         );
+    }
+
+    #[test]
+    fn test_translate_by_codes_offline_and_empty() {
+        let empty = translate_by_codes("   ", "id", "en", true).unwrap();
+        assert!(empty.translated_text.is_empty());
+        assert_eq!(empty.target_language, "en");
+
+        let res = translate_by_codes_with_endpoint(
+            "http://127.0.0.1:9/unreachable",
+            "Thank you",
+            "en",
+            "id",
+            false,
+        )
+        .unwrap();
+        assert!(res.is_offline);
+        assert_eq!(res.translated_text, "Terima kasih");
     }
 }

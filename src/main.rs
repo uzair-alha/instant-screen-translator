@@ -1,27 +1,46 @@
 #![windows_subsystem = "windows"]
 
 mod capture;
+mod clipboard;
 mod config;
 mod hotkey;
 mod ocr;
 mod overlay;
+mod startup;
 mod translate;
 mod tray;
+mod tts;
 mod types;
 
 use std::cell::RefCell;
+use std::sync::OnceLock;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_SINGLETHREADED};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    PostQuitMessage, RegisterClassExW, TranslateMessage, MSG, WM_CONTEXTMENU, WM_DESTROY,
-    WM_HOTKEY, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, TranslateMessage, MSG,
+    WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
+
+const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+const PBT_APMRESUMEAUTOMATIC_VAL: usize = 0x0012;
+static TASKBAR_CREATED_MSG: OnceLock<u32> = OnceLock::new();
+
+fn taskbar_created_msg() -> u32 {
+    *TASKBAR_CREATED_MSG.get_or_init(|| unsafe {
+        let name = to_wide_null("TaskbarCreated");
+        RegisterWindowMessageW(PCWSTR(name.as_ptr()))
+    })
+}
 
 use crate::tray::{TrayIcon, WM_TRAY_ICON};
 use crate::types::{AppConfig, TrayCommand};
@@ -30,6 +49,7 @@ struct AppState {
     config: AppConfig,
     tray: Option<TrayIcon>,
     busy: bool,
+    exiting_via_menu: bool,
 }
 
 thread_local! {
@@ -51,6 +71,42 @@ fn install_panic_hook() {
             .unwrap_or_else(|| "unknown location".to_string());
         config::append_log("PANIC", &format!("{payload} at {location}"));
     }));
+}
+
+struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+enum SingleInstance {
+    Acquired(SingleInstanceGuard),
+    AlreadyRunning,
+    Unavailable,
+}
+
+fn acquire_single_instance_mutex() -> SingleInstance {
+    let name = to_wide_null("Local\\InstantScreenTranslator_SingleInstance");
+    unsafe {
+        match CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
+            Ok(handle) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(handle);
+                    SingleInstance::AlreadyRunning
+                } else {
+                    SingleInstance::Acquired(SingleInstanceGuard(handle))
+                }
+            }
+            Err(err) => {
+                config::append_log("STARTUP", &format!("CreateMutexW failed: {err}"));
+                SingleInstance::Unavailable
+            }
+        }
+    }
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -134,6 +190,7 @@ fn run_translate_pipeline(config: &mut AppConfig) -> Result<(), String> {
         &snapshot,
         config.source_language,
         &config.target_language,
+        config.offline_mode,
     )?
     else {
         return Ok(());
@@ -301,6 +358,34 @@ fn handle_tray_menu_inner(hwnd: HWND) {
                 }
             });
         }
+        TrayCommand::ToggleStartWithWindows => {
+            let target = !startup::is_start_with_windows_enabled();
+            match startup::set_start_with_windows(target) {
+                Ok(()) => {
+                    let msg = if target {
+                        "Start with Windows enabled"
+                    } else {
+                        "Start with Windows disabled"
+                    };
+                    APP_STATE.with(|cell| {
+                        if let Some(state) = cell.borrow().as_ref() {
+                            if let Some(tray) = &state.tray {
+                                tray.show_balloon("Startup Setting", msg);
+                            }
+                        }
+                    });
+                }
+                Err(err) => {
+                    APP_STATE.with(|cell| {
+                        if let Some(state) = cell.borrow().as_ref() {
+                            if let Some(tray) = &state.tray {
+                                tray.show_balloon("Startup Error", &err);
+                            }
+                        }
+                    });
+                }
+            }
+        }
         TrayCommand::CheckConnection => {
             let online = translate::check_online_connection();
             APP_STATE.with(|cell| {
@@ -316,9 +401,16 @@ fn handle_tray_menu_inner(hwnd: HWND) {
                 }
             });
         }
-        TrayCommand::Exit => unsafe {
-            PostQuitMessage(0);
-        },
+        TrayCommand::Exit => {
+            APP_STATE.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    state.exiting_via_menu = true;
+                }
+            });
+            unsafe {
+                PostQuitMessage(0);
+            }
+        }
     }
 }
 
@@ -328,6 +420,18 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let tb_created = taskbar_created_msg();
+    if tb_created != 0 && msg == tb_created {
+        APP_STATE.with(|cell| {
+            if let Some(state) = cell.borrow().as_ref() {
+                if let Some(tray) = &state.tray {
+                    tray.re_add(&state.config);
+                }
+            }
+        });
+        return LRESULT(0);
+    }
+
     match msg {
         WM_HOTKEY if wparam.0 as i32 == hotkey::HOTKEY_ID => {
             handle_hotkey(hwnd);
@@ -340,7 +444,25 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_POWERBROADCAST_MSG if wparam.0 == PBT_APMRESUMEAUTOMATIC_VAL => {
+            APP_STATE.with(|cell| {
+                if let Some(state) = cell.borrow().as_ref() {
+                    if let Some(tray) = &state.tray {
+                        tray.ensure_present(&state.config);
+                    }
+                }
+            });
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_DESTROY => {
+            let expected = APP_STATE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.exiting_via_menu)
+            });
+            if !expected {
+                config::append_log("WM_DESTROY", "Host window destroyed unexpectedly");
+            }
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -391,6 +513,16 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
+    let _instance_guard = match acquire_single_instance_mutex() {
+        SingleInstance::AlreadyRunning => return,
+        SingleInstance::Acquired(guard) => Some(guard),
+        SingleInstance::Unavailable => None,
+    };
+
+    // Initialize WinRT STA once for the UI thread and keep it alive for process lifetime
+    // so `windows::core::FactoryCache` statics never reference an uninitialized apartment.
+    let _ = unsafe { RoInitialize(RO_INIT_SINGLETHREADED) };
+
     let cfg = config::load_config();
     let hwnd = match create_host_window() {
         Ok(h) => h,
@@ -412,6 +544,7 @@ fn main() {
             config: cfg,
             tray,
             busy: false,
+            exiting_via_menu: false,
         });
     });
 

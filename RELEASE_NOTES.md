@@ -1,26 +1,31 @@
-# Instant Screen Translator `v0.1.0-beta.1`
+# Instant Screen Translator `v0.1.0-beta.2`
 
 A lightweight, zero-clutter Windows desktop screen translator built with **Rust**, **Win32**, **Direct2D / DirectWrite**, and **Windows.Media.Ocr**.
 
 ---
 
-## Key Features
+## What's New in `v0.1.0-beta.2`
 
-- **System Tray Native App:** No main window, no `Alt + Tab` entry, and near-zero idle CPU overhead, with a custom embedded app icon (`assets/app.ico`) in both Explorer and the Windows System Tray.
-- **Circle-to-Search Style Overlay (`Alt + T`):** Freezes the screen with a subtle dark dim overlay, provides a top-center **Floating Language Pill** (`[ Source ▾ -> Target ▾ ]`), and lets you drag any region to translate.
-- **In-Place Masked Rendering:** Extracts per-line text via `Windows.Media.Ocr`, translates in full sentence context, masks original lines with sampled background colors, and renders translated text cleanly in place.
-- **Online + Offline Fallback:** Translates via Google Translate over HTTPS (`5s` global / `3s` connect timeout with persistent HTTP/TLS connection reuse) and falls back to a lazy-loaded local dictionary (`[Offline]` badge) when offline or timed out.
-- **HiDPI / Multi-Monitor Support:** `PerMonitorV2` DPI awareness via `app.manifest` and `SetProcessDpiAwarenessContext`.
-- **Persistent Config & Diagnostics:** Saves preferences to `%APPDATA%\InstantScreenTranslator\config.json` and logs panics/errors to `%APPDATA%\InstantScreenTranslator\crash.log`.
+### New Features
+- **Quick Reply (`✎ Ketik`) Overlay Panel (`src/overlay.rs`, `src/clipboard.rs`, `src/translate.rs`):**
+  - Type replies directly inside the `Alt + T` overlay, press **`Enter`** to translate and **auto-copy** to the Windows Clipboard (`✓ Copied`), and press **`Esc`** to close and immediately paste (`Ctrl + V`).
+  - Supports multi-language input & output (`Auto`, `ID`, `EN`, `JA`, `ZH`, `KO`, `AR`), `⇄` language swap, localized input placeholders, and `Copy` button.
+- **Pronunciation / Romanization (`dt=rm`) & Voice (`🔊` TTS) (`src/translate.rs`, `src/tts.rs`, `src/overlay.rs`):**
+  - Displays target-language romanization/pronunciation in muted italic below the Quick Reply output.
+  - Adds a non-blocking `🔊` speaker button that plays Google Translate TTS audio on a background thread via Windows MCI (`mciSendStringW`).
+- **Arabic (`AR`) Language Support (`src/types.rs`, `src/ocr.rs`, `src/translate.rs`):**
+  - Full `Arabic (AR)` support across Screen Translate (with Arabic script scoring in `Auto` OCR mode) and Quick Reply (`dt=rm` + `🔊` TTS).
+- **Draggable Floating Pill & Quick Reply Panel (`src/overlay.rs`):**
+  - Drag the Floating Pill (`⋮⋮`) or Quick Reply header anywhere within the monitor bounds (`8px` padding), with automatic bottom-edge flip.
+- **Single-Instance Guard & Start with Windows (`src/main.rs`, `src/startup.rs`, `src/tray.rs`):**
+  - Named Win32 mutex (`Local\InstantScreenTranslator_SingleInstance`) prevents duplicate instances.
+  - Tray menu **"Start with Windows"** toggle manages `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\InstantScreenTranslator`.
 
----
-
-## Fixes Included in `v0.1.0-beta.1`
-
-- **Win32 `WM_QUIT` Queue Poisoning (`src/overlay.rs`):** Removed `PostQuitMessage(0)` from `overlay_wnd_proc` and `toast_wnd_proc`; modal overlay and toast loops now exit cleanly via `done: bool` (preserving any external `WM_QUIT` for the host loop) and release mouse capture on cancel.
-- **Silent Exit & Re-entrancy Hardening (`src/main.rs`, `src/config.rs`, `src/overlay.rs`):** Added a panic hook logging to `crash.log`, `std::panic::catch_unwind` + `state.busy` re-entrancy guards around hotkey and tray handlers, `GetMessageW` error checking, and `RefCell<OverlayState>` with `try_borrow_mut()` in `overlay_wnd_proc`.
-- **Two-Pass In-Place Rendering (`src/overlay.rs`):** Draws all background masks before drawing text layouts on top, fits font size (`8.5`pt–`34`pt) against both width and height with `DWRITE_WORD_WRAPPING_NO_WRAP`, and expands mask width within screen bounds so adjacent lines never cover or clip translated text.
-- **Online Translation & Small-Text OCR (`src/translate.rs`, `src/ocr.rs`):** Reuses a persistent `OnceLock<ureq::Agent>` with a `5s` timeout (`3s` connect), logs online errors to `crash.log`, and applies 2x bilinear upscaling to small captured regions (`< 600x250`) before OCR.
+### Stability & Reliability Fixes
+- **Fixed `0xc0000005` WinRT `FactoryCache` Access Violation (`src/main.rs`, `src/ocr.rs`):** Initialized WinRT STA once for the process lifetime and removed `RoUninitialize()` from per-call OCR teardown so `windows::core::FactoryCache` statics never reference an uninitialized apartment.
+- **Fixed Stale Keep-Alive Socket Failures (`os error 10054`) (`src/translate.rs`, `src/tts.rs`):** Added `.max_idle_age(15s)` on the pooled `ureq::Agent` and automatic single-retry with a fresh unpooled agent (`max_idle_connections(0)`) on pooled transport errors after idle/sleep.
+- **Tray Icon Recovery After Explorer Restart / Sleep (`src/main.rs`, `src/tray.rs`):** Registered `TaskbarCreated` (`RegisterWindowMessageW`) and `WM_POWERBROADCAST` (`PBT_APMRESUMEAUTOMATIC`) to automatically re-add/verify the tray icon, and logged unexpected `WM_DESTROY` events to `crash.log`.
+- **Actionable Missing OCR Pack Error (`src/ocr.rs`):** Clearer message when a specifically chosen OCR language pack is missing.
 
 ---
 
@@ -34,13 +39,13 @@ A lightweight, zero-clutter Windows desktop screen translator built with **Rust*
 
 ## Quick Start & Packaging
 
-1. Download `ist-v0.1.0-beta.1-win64.zip` (`1,101,675` bytes) containing `ist.exe`, `README.md`, and `LICENSE`.
+1. Download `ist-v0.1.0-beta.2-win64.zip` (`1,136,087` bytes) containing `ist.exe`, `README.md`, and `LICENSE`.
 2. Extract and run `ist.exe`.
-3. Press **`Alt + T`** to select a region and translate; press **`Esc`** or click to dismiss. Right-click the System Tray icon to configure languages, hotkey, or offline mode.
+3. Press **`Alt + T`** to drag-select a region or click **`✎ Ketik`** to type, translate, hear pronunciation (`🔊`), and auto-copy. Right-click the System Tray icon to configure languages, hotkey, offline mode, or **Start with Windows**.
 
 ### Checksums (SHA-256)
 
 | File | Size (bytes) | SHA-256 |
 | :--- | ---: | :--- |
-| `ist.exe` | 1,920,512 | `CFF2451A1EF486047809898A0A507DE75512CD73784A64E99A5E75855AC0FC73` |
-| `ist-v0.1.0-beta.1-win64.zip` | 1,101,675 | `0429F7EA918660BBE054BDC48BEB8F5112F0DD044AABC16D9DF7248A2F774FB8` |
+| `ist.exe` | 1,986,048 | `49F7E30F147EC07450D75D235F4C4B0CF8353A3563FA882EA0BDFFBB52F245C2` |
+| `ist-v0.1.0-beta.2-win64.zip` | 1,136,087 | `D81B12EF5740F6B0AC32FE68C72A08FA36BEB65D774FBF429DBF663F167E09B8` |
