@@ -54,3 +54,6 @@ A lightweight, zero-clutter Windows desktop screen translator built with **Rust*
 | :--- | ---: | :--- |
 | `ist.exe` | 2,060,288 | `4764156ED28E07C2F686307244B872DDB061688FC7EEE3469EF72A6BF55D055D` |
 | `ist-v1.0.0-win64.zip` | 1,170,378 | `3F71B769C0EB8EA8B20D387C8DC7C31077188D184D410B06E7410BFEED7A5CE6` |
+
+> [!NOTE]
+> **A Friendly Reminder:** Instant Screen Translator is meant to be a quick **helper tool**, not a replacement for actually learning a language. Use it to bridge gaps when you're stuck, and keep practicing seriously—nothing beats understanding another language on your own.

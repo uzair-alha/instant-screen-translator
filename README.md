@@ -86,6 +86,9 @@ target\release\ist.exe
 | `build.rs` | Embeds `assets/app.ico` (`1 ICON`) and `app.manifest` (`PerMonitorV2` DPI awareness) for both MSVC and GNU/LLVM toolchains |
 | `assets/` | App branding assets (`app.ico`, `logo.png`, `banner.png`) |
 
+> [!NOTE]
+> **A Friendly Reminder:** Instant Screen Translator is meant to be a quick **helper tool**, not a replacement for actually learning a language. Use it to bridge gaps when you're stuck, and keep practicing seriously—nothing beats understanding another language on your own.
+
 ## License
 
 Licensed under the [MIT License](LICENSE).
