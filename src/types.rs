@@ -44,6 +44,7 @@ pub struct CapturedRegion {
 pub enum SourceLanguage {
     Auto,
     English,
+    EnglishSlang,
     Japanese,
     ChineseSimplified,
     Korean,
@@ -57,9 +58,10 @@ impl Default for SourceLanguage {
 }
 
 impl SourceLanguage {
-    pub const ALL: [SourceLanguage; 6] = [
+    pub const ALL: [SourceLanguage; 7] = [
         SourceLanguage::Auto,
         SourceLanguage::English,
+        SourceLanguage::EnglishSlang,
         SourceLanguage::Japanese,
         SourceLanguage::ChineseSimplified,
         SourceLanguage::Korean,
@@ -70,7 +72,7 @@ impl SourceLanguage {
     pub fn as_bcp47(self) -> Option<&'static str> {
         match self {
             Self::Auto => None,
-            Self::English => Some("en-US"),
+            Self::English | Self::EnglishSlang => Some("en-US"),
             Self::Japanese => Some("ja"),
             Self::ChineseSimplified => Some("zh-Hans"),
             Self::Korean => Some("ko"),
@@ -82,7 +84,7 @@ impl SourceLanguage {
     pub fn as_translate_code(self) -> &'static str {
         match self {
             Self::Auto => "auto",
-            Self::English => "en",
+            Self::English | Self::EnglishSlang => "en",
             Self::Japanese => "ja",
             Self::ChineseSimplified => "zh-CN",
             Self::Korean => "ko",
@@ -95,6 +97,7 @@ impl SourceLanguage {
         match self {
             Self::Auto => "Auto Detect",
             Self::English => "English (EN)",
+            Self::EnglishSlang => "English Slang (EN-S)",
             Self::Japanese => "Japanese (JA)",
             Self::ChineseSimplified => "Chinese (ZH)",
             Self::Korean => "Korean (KO)",
@@ -107,6 +110,7 @@ impl SourceLanguage {
         match self {
             Self::Auto => "Auto",
             Self::English => "EN",
+            Self::EnglishSlang => "EN-S",
             Self::Japanese => "JA",
             Self::ChineseSimplified => "ZH",
             Self::Korean => "KO",
@@ -120,6 +124,7 @@ impl SourceLanguage {
 pub enum TargetLanguage {
     Indonesian,
     English,
+    EnglishSlang,
     Japanese,
     ChineseSimplified,
     Korean,
@@ -133,9 +138,10 @@ impl Default for TargetLanguage {
 }
 
 impl TargetLanguage {
-    pub const ALL: [TargetLanguage; 6] = [
+    pub const ALL: [TargetLanguage; 7] = [
         TargetLanguage::Indonesian,
         TargetLanguage::English,
+        TargetLanguage::EnglishSlang,
         TargetLanguage::Japanese,
         TargetLanguage::ChineseSimplified,
         TargetLanguage::Korean,
@@ -146,6 +152,7 @@ impl TargetLanguage {
         match self {
             Self::Indonesian => "id",
             Self::English => "en",
+            Self::EnglishSlang => "en-slang",
             Self::Japanese => "ja",
             Self::ChineseSimplified => "zh-CN",
             Self::Korean => "ko",
@@ -156,6 +163,7 @@ impl TargetLanguage {
     pub fn from_code(code: &str) -> Self {
         match code {
             "en" => Self::English,
+            "en-slang" | "en-s" | "en-S" => Self::EnglishSlang,
             "ja" => Self::Japanese,
             "zh-CN" | "zh" | "zh-Hans" => Self::ChineseSimplified,
             "ko" => Self::Korean,
@@ -168,6 +176,7 @@ impl TargetLanguage {
         match self {
             Self::Indonesian => "Indonesian (ID)",
             Self::English => "English (EN)",
+            Self::EnglishSlang => "English Slang (EN-S)",
             Self::Japanese => "Japanese (JA)",
             Self::ChineseSimplified => "Chinese (ZH)",
             Self::Korean => "Korean (KO)",
@@ -179,6 +188,7 @@ impl TargetLanguage {
         match self {
             Self::Indonesian => "ID",
             Self::English => "EN",
+            Self::EnglishSlang => "EN-S",
             Self::Japanese => "JA",
             Self::ChineseSimplified => "ZH",
             Self::Korean => "KO",
@@ -291,6 +301,8 @@ pub struct AppConfig {
     pub target_language: String,
     pub hotkey: HotkeyConfig,
     pub offline_mode: bool,
+    #[serde(default)]
+    pub gemini_api_key: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -300,6 +312,7 @@ impl Default for AppConfig {
             target_language: "id".to_string(),
             hotkey: HotkeyConfig::default(),
             offline_mode: false,
+            gemini_api_key: None,
         }
     }
 }
@@ -312,6 +325,7 @@ pub enum TrayCommand {
     SetHotkey(HotkeyConfig),
     ToggleOfflineMode,
     ToggleStartWithWindows,
+    ConfigureGeminiKey,
     CheckConnection,
     Exit,
 }

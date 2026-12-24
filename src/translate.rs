@@ -10,6 +10,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
 const TRANSLATE_ENDPOINT: &str = "https://translate.googleapis.com/translate_a/single";
 const CONNECTIVITY_CHECK_URL: &str = "https://translate.googleapis.com/generate_204";
+const GEMINI_MODELS: &[&str] = &[
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+];
 
 static HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
@@ -317,6 +322,47 @@ look=lihat
 talk=bicara
 speak=bicara
 read=baca
+idk=aku tidak tahu
+idc=aku tidak peduli
+imo=menurutku
+imho=menurutku
+tbh=sejujurnya
+ngl=jujur saja
+brb=segera kembali
+gtg=harus pergi
+omw=sedang di jalan
+nvm=lupakan saja
+btw=ngomong-ngomong
+jk=bercanda
+lmk=kabari aku
+ttyl=bicara lagi nanti
+hmu=hubungi aku
+wyd=lagi apa
+hbu=kalau kamu
+gg=permainan bagus
+ez=mudah
+hi=hai
+yo=hei
+sup=apa kabar
+wassup=apa kabar
+nah=tidak
+hella=sangat
+bruh=bro
+sus=mencurigakan
+deadass=serius
+gonna=akan
+wanna=ingin
+gotta=harus
+pls=tolong
+cuz=karena
+prolly=mungkin
+omg=ya tuhan
+wth=apa-apaan
+lol=haha
+cya=sampai jumpa
+nm=tidak banyak
+damn=wah
+facts=setuju
 ";
 
 const OFFLINE_CJK_ID: &str = "\
@@ -589,6 +635,7 @@ pub fn translate_by_codes(
     source_code: &str,
     target_code: &str,
     force_offline: bool,
+    gemini_api_key: Option<&str>,
 ) -> Result<TranslationResult, String> {
     translate_by_codes_with_endpoint(
         TRANSLATE_ENDPOINT,
@@ -596,12 +643,286 @@ pub fn translate_by_codes(
         source_code,
         target_code,
         force_offline,
+        gemini_api_key,
     )
+}
+
+fn is_en_slang_code(code: &str) -> bool {
+    matches!(
+        code.trim().to_ascii_lowercase().as_str(),
+        "en-slang" | "en-s"
+    )
+}
+
+fn normalize_target_code(code: &str) -> &str {
+    if is_en_slang_code(code) {
+        "en"
+    } else {
+        code
+    }
+}
+
+fn replace_phrases_ci(text: &str, rules: &[(&str, &str)], standalone_no_slang: bool) -> String {
+    fn is_word_char(c: char) -> bool {
+        c.is_alphanumeric() || c == '_' || c == '\''
+    }
+
+    fn capitalize_first(s: &str) -> String {
+        let mut chars = s.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => String::new(),
+        }
+    }
+
+    let mut out_lines = Vec::new();
+    for line in text.split('\n') {
+        let line_ends_with_question = line.trim_end().ends_with('?');
+        let mut out = String::with_capacity(line.len());
+        let mut i = 0usize;
+        while i < line.len() {
+            let prev_is_word = line[..i].chars().next_back().is_some_and(is_word_char);
+            let mut matched = false;
+
+            if !prev_is_word {
+                let rest = &line[i..];
+                for &(pat, rep) in rules {
+                    if rest.len() >= pat.len() && rest.is_char_boundary(pat.len()) {
+                        let candidate = &rest[..pat.len()];
+                        if candidate.eq_ignore_ascii_case(pat) {
+                            let after = rest[pat.len()..].chars().next();
+                            let next_is_word = after.is_some_and(is_word_char);
+                            if !next_is_word {
+                                if standalone_no_slang
+                                    && pat == "no"
+                                    && !matches!(after, None | Some(',' | '!' | '.'))
+                                {
+                                    continue;
+                                }
+                                if standalone_no_slang && pat == "what a" && line_ends_with_question
+                                {
+                                    continue;
+                                }
+                                let starts_upper = candidate
+                                    .chars()
+                                    .next()
+                                    .is_some_and(|c| c.is_uppercase())
+                                    && !(standalone_no_slang && pat.starts_with("I ") && i > 0);
+                                if starts_upper {
+                                    out.push_str(&capitalize_first(rep));
+                                } else {
+                                    out.push_str(rep);
+                                }
+                                i += pat.len();
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !matched {
+                if let Some(ch) = line[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+        out_lines.push(out);
+    }
+    out_lines.join("\n")
+}
+
+/// Normalizes English slang & chat abbreviations into standard English before translation.
+pub fn normalize_english_slang_to_standard(text: &str) -> String {
+    const SLANG_TO_STANDARD: &[(&str, &str)] = &[
+        ("hits different", "feels special"),
+        ("not gonna lie", "not going to lie"),
+        ("to be honest", "honestly"),
+        ("for real", "really"),
+        ("no cap", "seriously"),
+        ("on god", "I swear"),
+        ("my bad", "my fault"),
+        ("clutched", "succeeded under pressure"),
+        ("ghosting", "ignoring"),
+        ("ghosted", "ignored"),
+        ("highkey", "very"),
+        ("deadass", "seriously"),
+        ("lowkey", "somewhat"),
+        ("bussin", "delicious"),
+        ("cringe", "awkward"),
+        ("finna", "going to"),
+        ("gonna", "going to"),
+        ("wanna", "want to"),
+        ("gotta", "have to"),
+        ("kinda", "kind of"),
+        ("sorta", "sort of"),
+        ("ain't", "is not"),
+        ("y'all", "you all"),
+        ("hella", "very"),
+        ("salty", "bitter"),
+        ("based", "admirable"),
+        ("legit", "genuine"),
+        ("wassup", "what is up"),
+        ("frfr", "really"),
+        ("bruh", "bro"),
+        ("rizz", "charisma"),
+        ("simp", "obsessed fan"),
+        ("fomo", "fear of missing out"),
+        ("tysm", "thank you so much"),
+        ("imho", "in my humble opinion"),
+        ("ttyl", "talk to you later"),
+        ("istg", "I swear to god"),
+        ("glhf", "good luck have fun"),
+        ("prolly", "probably"),
+        ("facts", "I agree"),
+        ("dope", "cool"),
+        ("fire", "awesome"),
+        ("sick", "cool"),
+        ("wild", "crazy"),
+        ("slay", "do great"),
+        ("flex", "show off"),
+        ("goat", "greatest of all time"),
+        ("damn", "wow"),
+        ("ngl", "not going to lie"),
+        ("tbh", "to be honest"),
+        ("idk", "I do not know"),
+        ("idc", "I do not care"),
+        ("imo", "in my opinion"),
+        ("smh", "shaking my head"),
+        ("irl", "in real life"),
+        ("brb", "be right back"),
+        ("gtg", "got to go"),
+        ("g2g", "got to go"),
+        ("omw", "on my way"),
+        ("nvm", "never mind"),
+        ("btw", "by the way"),
+        ("fyi", "for your information"),
+        ("lmk", "let me know"),
+        ("hmu", "contact me"),
+        ("wyd", "what are you doing"),
+        ("hbu", "how about you"),
+        ("afk", "away from keyboard"),
+        ("pls", "please"),
+        ("cuz", "because"),
+        ("omg", "oh my god"),
+        ("wth", "what the heck"),
+        ("lol", "laughing out loud"),
+        ("cya", "see you later"),
+        ("nm", "nothing much"),
+        ("nah", "no"),
+        ("cap", "lie"),
+        ("ong", "I swear"),
+        ("bet", "okay"),
+        ("sus", "suspicious"),
+        ("mid", "mediocre"),
+        ("lit", "amazing"),
+        ("fam", "friend"),
+        ("sup", "what is up"),
+        ("wsg", "what is good"),
+        ("dm", "direct message"),
+        ("rn", "right now"),
+        ("af", "very"),
+        ("fr", "for real"),
+        ("ty", "thank you"),
+        ("yw", "you are welcome"),
+        ("np", "no problem"),
+        ("jk", "just kidding"),
+        ("gg", "good game"),
+        ("wp", "well played"),
+        ("op", "overpowered"),
+        ("ez", "easy"),
+        ("ah", "oh"),
+        ("hi", "hello"),
+        ("yo", "hey"),
+    ];
+    replace_phrases_ci(text, SLANG_TO_STANDARD, false)
+}
+
+/// Stylizes standard English output into casual English slang when target is `EnglishSlang`.
+pub fn stylize_english_to_slang(text: &str) -> String {
+    const STANDARD_TO_SLANG: &[(&str, &str)] = &[
+        ("in my humble opinion", "imho"),
+        ("thank you so much", "tysm"),
+        ("not going to lie", "ngl"),
+        ("talk to you later", "ttyl"),
+        ("what are you doing", "wyd"),
+        ("for your information", "fyi"),
+        ("laughing out loud", "lol"),
+        ("oh my goodness", "omg"),
+        ("you are welcome", "yw"),
+        ("you're welcome", "yw"),
+        ("see you later", "cya"),
+        ("what the heck", "wth"),
+        ("I do not know", "idk"),
+        ("I don't know", "idk"),
+        ("I do not care", "idc"),
+        ("I don't care", "idc"),
+        ("in my opinion", "imo"),
+        ("to be honest", "tbh"),
+        ("how about you", "hbu"),
+        ("be right back", "brb"),
+        ("nothing much", "nm"),
+        ("in real life", "irl"),
+        ("let me know", "lmk"),
+        ("that is so", "that's hella"),
+        ("that's so", "that's hella"),
+        ("what is up", "sup"),
+        ("what's up", "sup"),
+        ("oh my god", "omg"),
+        ("hit me up", "hmu"),
+        ("thank you", "ty"),
+        ("got to go", "gtg"),
+        ("on my way", "omw"),
+        ("never mind", "nvm"),
+        ("no problem", "np"),
+        ("by the way", "btw"),
+        ("just kidding", "jk"),
+        ("right now", "rn"),
+        ("for real", "fr"),
+        ("going to", "gonna"),
+        ("want to", "wanna"),
+        ("got to", "gotta"),
+        ("kind of", "kinda"),
+        ("sort of", "sorta"),
+        ("you all", "y'all"),
+        ("my fault", "my bad"),
+        ("good job", "gg"),
+        ("all right", "bet"),
+        ("see you", "cya"),
+        ("I agree", "facts"),
+        ("what a", "that's one hell of a"),
+        ("incredibly", "mad"),
+        ("extremely", "stupid"),
+        ("probably", "prolly"),
+        ("because", "cuz"),
+        ("brother", "bro"),
+        ("alright", "bet"),
+        ("awesome", "fire"),
+        ("amazing", "fire"),
+        ("friend", "fam"),
+        ("please", "pls"),
+        ("really", "fr"),
+        ("insane", "wild"),
+        ("crazy", "wild"),
+        ("sorry", "my bad"),
+        ("hello", "hi"),
+        ("cool", "dope"),
+        ("okay", "bet"),
+        ("very", "hella"),
+        ("wow", "damn"),
+        ("no", "nah"),
+    ];
+    replace_phrases_ci(text, STANDARD_TO_SLANG, true)
 }
 
 fn source_language_from_code(code: &str) -> SourceLanguage {
     match code.trim().to_ascii_lowercase().as_str() {
         "en" => SourceLanguage::English,
+        "en-slang" | "en-s" => SourceLanguage::EnglishSlang,
         "ja" => SourceLanguage::Japanese,
         "zh-cn" | "zh" => SourceLanguage::ChineseSimplified,
         "ko" => SourceLanguage::Korean,
@@ -616,6 +937,7 @@ fn translate_by_codes_with_endpoint(
     source_code: &str,
     target_code: &str,
     force_offline: bool,
+    gemini_api_key: Option<&str>,
 ) -> Result<TranslationResult, String> {
     let trimmed = text.trim().to_string();
     let src = if source_code.trim().is_empty() {
@@ -640,9 +962,46 @@ fn translate_by_codes_with_endpoint(
         });
     }
 
+    let src_is_slang = is_en_slang_code(src);
+    let dst_is_slang = is_en_slang_code(target);
+
+    if !force_offline && (src_is_slang || dst_is_slang) {
+        if let Some(key) = gemini_api_key.map(str::trim).filter(|k| !k.is_empty()) {
+            match gemini_translate_en_slang(&trimmed, src, target, key) {
+                Ok(translated_text) => {
+                    return Ok(TranslationResult {
+                        original_text: trimmed,
+                        translated_text,
+                        romanization: None,
+                        source_language: None,
+                        target_language: target.to_string(),
+                        is_offline: false,
+                    });
+                }
+                Err(err) => {
+                    #[cfg(not(test))]
+                    crate::config::append_log("GEMINI", &err);
+                    #[cfg(test)]
+                    let _ = err;
+                }
+            }
+        }
+    }
+
+    let effective_input = if src_is_slang {
+        normalize_english_slang_to_standard(&trimmed)
+    } else {
+        trimmed.clone()
+    };
+    let api_src = if src_is_slang { "en" } else { src };
+    let api_target = normalize_target_code(target);
+
     if !force_offline {
-        match translate_online(endpoint, &trimmed, src, target) {
-            Ok((translated_text, detected_lang, romanization)) => {
+        match translate_online(endpoint, &effective_input, api_src, api_target) {
+            Ok((mut translated_text, detected_lang, romanization)) => {
+                if dst_is_slang {
+                    translated_text = stylize_english_to_slang(&translated_text);
+                }
                 return Ok(TranslationResult {
                     original_text: trimmed,
                     translated_text,
@@ -661,7 +1020,12 @@ fn translate_by_codes_with_endpoint(
         }
     }
 
-    Ok(translate_offline(&trimmed, source_language_from_code(src), target))
+    let mut res = translate_offline(&effective_input, source_language_from_code(src), target);
+    res.original_text = trimmed;
+    if dst_is_slang {
+        res.translated_text = stylize_english_to_slang(&res.translated_text);
+    }
+    Ok(res)
 }
 
 /// Translates `text` from `source_lang` to `target_lang` (defaults to `"id"` if empty).
@@ -708,9 +1072,25 @@ fn translate_with_endpoint(
         });
     }
 
+    let effective_input = if source_lang == SourceLanguage::EnglishSlang {
+        normalize_english_slang_to_standard(&cleaned)
+    } else {
+        cleaned.clone()
+    };
+    let dst_is_slang = is_en_slang_code(target);
+    let api_target = normalize_target_code(target);
+
     if !force_offline {
-        match translate_online(endpoint, &cleaned, source_lang.as_translate_code(), target) {
-            Ok((translated_text, detected_lang, romanization)) => {
+        match translate_online(
+            endpoint,
+            &effective_input,
+            source_lang.as_translate_code(),
+            api_target,
+        ) {
+            Ok((mut translated_text, detected_lang, romanization)) => {
+                if dst_is_slang {
+                    translated_text = stylize_english_to_slang(&translated_text);
+                }
                 return Ok(TranslationResult {
                     original_text: cleaned,
                     translated_text,
@@ -729,7 +1109,12 @@ fn translate_with_endpoint(
         }
     }
 
-    Ok(translate_offline(&cleaned, source_lang, target))
+    let mut res = translate_offline(&effective_input, source_lang, target);
+    res.original_text = cleaned;
+    if dst_is_slang {
+        res.translated_text = stylize_english_to_slang(&res.translated_text);
+    }
+    Ok(res)
 }
 
 /// Translates `lines` in full sentence context (joining wrapped lines into coherent
@@ -741,6 +1126,7 @@ pub fn translate_lines_in_context(
     source_lang: SourceLanguage,
     target_lang: &str,
     force_offline: bool,
+    gemini_api_key: Option<&str>,
 ) -> Result<InPlaceTranslation, String> {
     let target = if target_lang.trim().is_empty() {
         "id"
@@ -807,6 +1193,7 @@ pub fn translate_lines_in_context(
         source_lang,
         target,
         force_offline,
+        gemini_api_key,
     )?;
 
     let mut per_line_translated = vec![String::new(); lines.len()];
@@ -873,10 +1260,52 @@ fn translate_raw_preserving_newlines(
     source_lang: SourceLanguage,
     target: &str,
     force_offline: bool,
+    gemini_api_key: Option<&str>,
 ) -> Result<TranslationResult, String> {
+    let src_is_slang = source_lang == SourceLanguage::EnglishSlang;
+    let dst_is_slang = is_en_slang_code(target);
+
+    if !force_offline && (src_is_slang || dst_is_slang) {
+        if let Some(key) = gemini_api_key.map(str::trim).filter(|k| !k.is_empty()) {
+            match gemini_translate_en_slang(text, source_lang.as_translate_code(), target, key) {
+                Ok(translated_text) => {
+                    return Ok(TranslationResult {
+                        original_text: text.to_string(),
+                        translated_text,
+                        romanization: None,
+                        source_language: None,
+                        target_language: target.to_string(),
+                        is_offline: false,
+                    });
+                }
+                Err(err) => {
+                    #[cfg(not(test))]
+                    crate::config::append_log("GEMINI", &err);
+                    #[cfg(test)]
+                    let _ = err;
+                }
+            }
+        }
+    }
+
+    let effective_input = if src_is_slang {
+        normalize_english_slang_to_standard(text)
+    } else {
+        text.to_string()
+    };
+    let api_target = normalize_target_code(target);
+
     if !force_offline {
-        match translate_online(endpoint, text, source_lang.as_translate_code(), target) {
-            Ok((translated_text, detected_lang, romanization)) => {
+        match translate_online(
+            endpoint,
+            &effective_input,
+            source_lang.as_translate_code(),
+            api_target,
+        ) {
+            Ok((mut translated_text, detected_lang, romanization)) => {
+                if dst_is_slang {
+                    translated_text = stylize_english_to_slang(&translated_text);
+                }
                 return Ok(TranslationResult {
                     original_text: text.to_string(),
                     translated_text,
@@ -894,7 +1323,12 @@ fn translate_raw_preserving_newlines(
             }
         }
     }
-    Ok(translate_offline(text, source_lang, target))
+    let mut res = translate_offline(&effective_input, source_lang, target);
+    res.original_text = text.to_string();
+    if dst_is_slang {
+        res.translated_text = stylize_english_to_slang(&res.translated_text);
+    }
+    Ok(res)
 }
 
 fn ends_with_sentence_punct(s: &str) -> bool {
@@ -1042,6 +1476,151 @@ fn send_translate_request(
         .map_err(|e| format!("Failed to read response body: {e}"))?;
 
     parse_google_translate_response(&body)
+}
+
+fn lang_label_for_prompt(code: &str) -> &'static str {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "id" => "Indonesian",
+        "en" => "English",
+        "en-slang" | "en-s" => "English Slang",
+        "ja" => "Japanese",
+        "zh-cn" | "zh" | "zh-hans" => "Chinese (Simplified)",
+        "ko" => "Korean",
+        "ar" | "ar-sa" => "Arabic",
+        _ => "the source language",
+    }
+}
+
+/// Parses a Gemini `generateContent` JSON response and extracts `candidates[0].content.parts[0].text`.
+pub fn parse_gemini_response(json_str: &str) -> Result<String, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json_str).map_err(|e| format!("Invalid Gemini JSON: {e}"))?;
+    let text = value
+        .get("candidates")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("content"))
+        .and_then(|c| c.get("parts"))
+        .and_then(|p| p.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|p| p.get("text"))
+        .and_then(|t| t.as_str())
+        .ok_or_else(|| "Missing Gemini candidate text".to_string())?;
+
+    let mut cleaned = text.trim();
+    if cleaned.len() >= 2 && cleaned.starts_with('"') && cleaned.ends_with('"') {
+        cleaned = cleaned[1..cleaned.len() - 1].trim();
+    }
+    if cleaned.is_empty() {
+        return Err("Empty Gemini translation response".to_string());
+    }
+    Ok(cleaned.to_string())
+}
+
+enum GeminiError {
+    NotFound(String),
+    Transport(String),
+    Other(String),
+}
+
+impl GeminiError {
+    fn into_message(self) -> String {
+        match self {
+            Self::NotFound(m) | Self::Transport(m) | Self::Other(m) => m,
+        }
+    }
+}
+
+fn send_gemini_request(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    prompt: &str,
+    api_key: &str,
+) -> Result<String, GeminiError> {
+    let payload = serde_json::json!({
+        "contents": [{
+            "parts": [{ "text": prompt }]
+        }]
+    });
+
+    let mut response = match agent
+        .post(endpoint)
+        .header("x-goog-api-key", api_key)
+        .header("Content-Type", "application/json")
+        .send_json(&payload)
+    {
+        Ok(resp) => resp,
+        Err(ureq::Error::StatusCode(404)) => {
+            return Err(GeminiError::NotFound(
+                "Gemini HTTP request failed: http status: 404".to_string(),
+            ));
+        }
+        Err(ureq::Error::StatusCode(code)) => {
+            return Err(GeminiError::Other(format!(
+                "Gemini HTTP request failed: http status: {code}"
+            )));
+        }
+        Err(e) => {
+            return Err(GeminiError::Transport(format!(
+                "Gemini HTTP request failed: {e}"
+            )));
+        }
+    };
+
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| GeminiError::Other(format!("Failed to read Gemini response body: {e}")))?;
+
+    parse_gemini_response(&body).map_err(GeminiError::Other)
+}
+
+/// Translates `text` via the user's BYO Gemini API key for natural `EN-S` slang.
+/// Tries current Gemini Flash models on 404 and never logs `api_key`.
+pub fn gemini_translate_en_slang(
+    text: &str,
+    src_code: &str,
+    dst_code: &str,
+    api_key: &str,
+) -> Result<String, String> {
+    let prompt = if is_en_slang_code(dst_code) && !is_en_slang_code(src_code) {
+        let src_name = if src_code.eq_ignore_ascii_case("auto") {
+            "the detected language"
+        } else {
+            lang_label_for_prompt(src_code)
+        };
+        format!(
+            "Translate the following text from {src_name} into natural, casual American/internet English slang (like a native friend or gamer chatting). Preserve line breaks if there are multiple lines. Return ONLY the single best translation—no quotes, no markdown, no explanation:\n\n{text}"
+        )
+    } else {
+        let dst_name = lang_label_for_prompt(dst_code);
+        format!(
+            "Translate the following English slang/chat text into natural {dst_name}. Preserve line breaks if there are multiple lines. Return ONLY the single best translation—no quotes, no markdown, no explanation:\n\n{text}"
+        )
+    };
+
+    let mut last_err = "No Gemini models configured".to_string();
+    for &model in GEMINI_MODELS {
+        let endpoint = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        );
+        let attempt = match send_gemini_request(http_agent(), &endpoint, &prompt, api_key) {
+            Ok(res) => return Ok(res),
+            Err(GeminiError::Transport(_)) => {
+                send_gemini_request(&fresh_http_agent(), &endpoint, &prompt, api_key)
+            }
+            Err(other) => Err(other),
+        };
+        match attempt {
+            Ok(res) => return Ok(res),
+            Err(GeminiError::NotFound(msg)) => {
+                last_err = msg;
+                continue;
+            }
+            Err(other) => return Err(other.into_message()),
+        }
+    }
+    Err(last_err)
 }
 
 fn translate_online(
@@ -1278,7 +1857,7 @@ mod tests {
         ];
 
         let res =
-            translate_lines_in_context(&lines, SourceLanguage::English, "id", true).unwrap();
+            translate_lines_in_context(&lines, SourceLanguage::English, "id", true, None).unwrap();
         assert!(res.is_offline);
         assert_eq!(res.lines.len(), 3);
         assert_eq!(res.lines[0].translated, "Permainan berakhir!");
@@ -1294,7 +1873,7 @@ mod tests {
 
     #[test]
     fn test_translate_by_codes_offline_and_empty() {
-        let empty = translate_by_codes("   ", "id", "en", true).unwrap();
+        let empty = translate_by_codes("   ", "id", "en", true, None).unwrap();
         assert!(empty.translated_text.is_empty());
         assert_eq!(empty.target_language, "en");
 
@@ -1304,9 +1883,96 @@ mod tests {
             "en",
             "id",
             false,
+            None,
         )
         .unwrap();
         assert!(res.is_offline);
         assert_eq!(res.translated_text, "Terima kasih");
+
+        let slang_src = translate_by_codes_with_endpoint(
+            "http://127.0.0.1:9/unreachable",
+            "ty",
+            "en-slang",
+            "id",
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(slang_src.is_offline);
+        assert_eq!(slang_src.translated_text, "Terima kasih");
+
+        let slang_dst = translate_by_codes_with_endpoint(
+            "http://127.0.0.1:9/unreachable",
+            "Hello, going to start",
+            "en",
+            "en-slang",
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(slang_dst.is_offline);
+        assert!(slang_dst.translated_text.contains("Hi"));
+    }
+
+    #[test]
+    fn test_normalize_english_slang_to_standard() {
+        assert_eq!(
+            normalize_english_slang_to_standard("ngl this is hella sus, frfr"),
+            "not going to lie this is very suspicious, really"
+        );
+        assert_eq!(
+            normalize_english_slang_to_standard("Nah, idk tbh. Brb!"),
+            "No, I do not know to be honest. Be right back!"
+        );
+        // Word boundaries: must not mangle normal words containing slang substrings
+        assert_eq!(
+            normalize_english_slang_to_standard("This capacity is open from high"),
+            "This capacity is open from high"
+        );
+    }
+
+    #[test]
+    fn test_stylize_english_to_slang() {
+        assert_eq!(
+            stylize_english_to_slang("To be honest, I do not know right now."),
+            "Tbh, idk rn."
+        );
+        assert_eq!(
+            stylize_english_to_slang("No, thank you so much!"),
+            "Nah, tysm!"
+        );
+        // Must not mangle "no way"
+        assert_eq!(
+            stylize_english_to_slang("There is no way I am going to lose."),
+            "There is no way I am gonna lose."
+        );
+        assert_eq!(
+            stylize_english_to_slang("wow, what a long name"),
+            "damn, that's one hell of a long name"
+        );
+        assert_eq!(
+            stylize_english_to_slang("What a long name?"),
+            "What a long name?"
+        );
+        assert_eq!(
+            stylize_english_to_slang("oh my god, that is so cool"),
+            "omg, that's hella dope"
+        );
+        assert_eq!(
+            stylize_english_to_slang("sorry brother, I am probably going to be right back"),
+            "my bad bro, I am prolly gonna brb"
+        );
+    }
+
+    #[test]
+    fn test_parse_gemini_response_valid_and_invalid() {
+        let valid = r#"{"candidates":[{"content":{"parts":[{"text":"  \"damn, that's one hell of a long name\"  "}]}}]}"#;
+        assert_eq!(
+            parse_gemini_response(valid).unwrap(),
+            "damn, that's one hell of a long name"
+        );
+        assert!(parse_gemini_response("not json").is_err());
+        assert!(parse_gemini_response(r#"{"candidates":[]}"#).is_err());
+        assert!(parse_gemini_response(r#"{"candidates":[{"content":{"parts":[{"text":"   "}]}}]}"#).is_err());
     }
 }

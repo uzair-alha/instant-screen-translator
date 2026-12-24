@@ -1,51 +1,56 @@
-# Instant Screen Translator `v0.1.0-beta.2`
+# Instant Screen Translator `v1.0.0` (Stable Release)
 
 A lightweight, zero-clutter Windows desktop screen translator built with **Rust**, **Win32**, **Direct2D / DirectWrite**, and **Windows.Media.Ocr**.
 
 ---
 
-## What's New in `v0.1.0-beta.2`
+## Highlights & What's New Since `v0.1.0-beta.2`
 
-### New Features
-- **Quick Reply (`✎ Ketik`) Overlay Panel (`src/overlay.rs`, `src/clipboard.rs`, `src/translate.rs`):**
-  - Type replies directly inside the `Alt + T` overlay, press **`Enter`** to translate and **auto-copy** to the Windows Clipboard (`✓ Copied`), and press **`Esc`** to close and immediately paste (`Ctrl + V`).
-  - Supports multi-language input & output (`Auto`, `ID`, `EN`, `JA`, `ZH`, `KO`, `AR`), `⇄` language swap, localized input placeholders, and `Copy` button.
-- **Pronunciation / Romanization (`dt=rm`) & Voice (`🔊` TTS) (`src/translate.rs`, `src/tts.rs`, `src/overlay.rs`):**
-  - Displays target-language romanization/pronunciation in muted italic below the Quick Reply output.
-  - Adds a non-blocking `🔊` speaker button that plays Google Translate TTS audio on a background thread via Windows MCI (`mciSendStringW`).
-- **Arabic (`AR`) Language Support (`src/types.rs`, `src/ocr.rs`, `src/translate.rs`):**
-  - Full `Arabic (AR)` support across Screen Translate (with Arabic script scoring in `Auto` OCR mode) and Quick Reply (`dt=rm` + `🔊` TTS).
-- **Draggable Floating Pill & Quick Reply Panel (`src/overlay.rs`):**
-  - Drag the Floating Pill (`⋮⋮`) or Quick Reply header anywhere within the monitor bounds (`8px` padding), with automatic bottom-edge flip.
-- **Single-Instance Guard & Start with Windows (`src/main.rs`, `src/startup.rs`, `src/tray.rs`):**
-  - Named Win32 mutex (`Local\InstantScreenTranslator_SingleInstance`) prevents duplicate instances.
-  - Tray menu **"Start with Windows"** toggle manages `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\InstantScreenTranslator`.
+### Raycast Dark UI & Direct2D Vector Icons
+- **Raycast Dark Theme (`#12141A`) (`src/overlay.rs`, `src/tray.rs`, `src/settings_dialog.rs`):**
+  - Unified `#12141A` panel/pill/menu surfaces, `#0B0D12` recessed input/output boxes, crisp `#FFFFFF26` / `#FFFFFF14` borders, and `#0EA5E9` / `#38BDF8` sky-blue accents across the Floating Pill, Quick Reply panel, System Tray menu, and Gemini API Settings modal.
+  - **Compact Floating Language Pill (`304×40px`):** Sleek centered pill with `8px` button radii, `20px` pill-to-panel gap, and proper dropdown Z-order on top of all overlay controls.
+  - **Direct2D Vector Icons (`src/overlay.rs`):** Replaced emoji/text glyphs with crisp vector geometry: `2×3` grip dots, right arrow, swap arrows, pencil (`Ketik`), speaker + sound-wave arcs (with diagonal slash when TTS is disabled), overlapping-rects `Copy` icon, emerald (`#34D399`) checkmark, `[Enter] Translate · [Esc] Close` keycaps, and `AI` / `Offline` micro status badges.
+- **Custom Dark System Tray Menu (`src/tray.rs`):**
+  - Replaced the light Win32 `TrackPopupMenu` with a custom Direct2D dark popup menu and cascading submenus matching the `#12141A` Raycast Dark aesthetic.
 
-### Stability & Reliability Fixes
-- **Fixed `0xc0000005` WinRT `FactoryCache` Access Violation (`src/main.rs`, `src/ocr.rs`):** Initialized WinRT STA once for the process lifetime and removed `RoUninitialize()` from per-call OCR teardown so `windows::core::FactoryCache` statics never reference an uninitialized apartment.
-- **Fixed Stale Keep-Alive Socket Failures (`os error 10054`) (`src/translate.rs`, `src/tts.rs`):** Added `.max_idle_age(15s)` on the pooled `ureq::Agent` and automatic single-retry with a fresh unpooled agent (`max_idle_connections(0)`) on pooled transport errors after idle/sleep.
-- **Tray Icon Recovery After Explorer Restart / Sleep (`src/main.rs`, `src/tray.rs`):** Registered `TaskbarCreated` (`RegisterWindowMessageW`) and `WM_POWERBROADCAST` (`PBT_APMRESUMEAUTOMATIC`) to automatically re-add/verify the tray icon, and logged unexpected `WM_DESTROY` events to `crash.log`.
-- **Actionable Missing OCR Pack Error (`src/ocr.rs`):** Clearer message when a specifically chosen OCR language pack is missing.
+### Quick Reply (`Ketik`) & Language Enhancements
+- **Multi-Line Auto-Expand & Scrolling (`src/overlay.rs`):**
+  - Quick Reply input and output boxes auto-expand up to monitor limits and support `WM_MOUSEWHEEL` scrolling with custom scrollbar thumbs.
+- **Inline `Copy` / `Copied` State (`src/overlay.rs`):**
+  - Clicking `Copy` (or pressing `Enter`) copies the translation to the Windows Clipboard and toggles the button inline to an emerald-tinted `✓ Copied` state while remaining clickable.
+- **TTS Character Limit Guard (`src/tts.rs`, `src/overlay.rs`):**
+  - Disables the speaker button (with diagonal slash and `IDC_ARROW` cursor) when output exceeds `180` characters (`MAX_TTS_CHARS = 180`).
+- **English Slang (`EN-S`) + Optional BYO Gemini API (`src/translate.rs`, `src/settings_dialog.rs`):**
+  - Added `English Slang (EN-S)` with natural slang normalization/stylization and optional user-provided Gemini API key support (with automatic model fallback on 404).
+  - Added **Gemini API Settings...** in the System Tray menu opening a dark Direct2D modal with masked key input and an eye show/hide toggle.
+
+### Included from `v0.1.0-beta.2`
+- Circle-to-Search style in-place screen translation (`Alt + T`, 2x bilinear upscaling for small UI regions, context-aware translation + offline dictionary fallback).
+- Pronunciation / romanization (`dt=rm`) and non-blocking background TTS (`mciSendStringW`).
+- Full `Arabic (AR)` support, single-instance mutex guard, **Start with Windows**, `TaskbarCreated` / sleep-resume tray recovery, and `crash.log` diagnostics.
 
 ---
 
 ## Requirements
 
 - **OS:** Windows 10 or Windows 11 (64-bit).
-- **Display Mode:** **Borderless Windowed** or **Windowed** mode is recommended for games.
+- **Display Mode:** **Borderless Windowed** or **Windowed** mode is recommended for games (*Exclusive Fullscreen* may minimize when a topmost overlay appears).
 - **OCR Language Packs:** Install desired language packs in **Windows Settings → Time & language → Language & region** for non-English recognition.
+
+> **Windows SmartScreen Note:** Because `ist.exe` is an unsigned indie binary, Windows Defender SmartScreen may show *"Windows protected your PC"* on first launch. Click **More info → Run anyway** (or verify the SHA-256 checksums below).
 
 ---
 
 ## Quick Start & Packaging
 
-1. Download `ist-v0.1.0-beta.2-win64.zip` (`1,136,087` bytes) containing `ist.exe`, `README.md`, and `LICENSE`.
-2. Extract and run `ist.exe`.
-3. Press **`Alt + T`** to drag-select a region or click **`✎ Ketik`** to type, translate, hear pronunciation (`🔊`), and auto-copy. Right-click the System Tray icon to configure languages, hotkey, offline mode, or **Start with Windows**.
+1. Download `ist-v1.0.0-win64.zip` (`1,170,378` bytes) containing `ist.exe`, `README.md`, and `LICENSE`.
+2. Extract and run `ist.exe` (no installer required; an icon appears in the Windows System Tray).
+3. Press **`Alt + T`** to drag-select a region or click **`Ketik`** to type, translate, hear pronunciation, and auto-copy. Right-click the System Tray icon to configure languages, hotkey, **Gemini API Settings...**, offline mode, or **Start with Windows**.
 
 ### Checksums (SHA-256)
 
 | File | Size (bytes) | SHA-256 |
 | :--- | ---: | :--- |
-| `ist.exe` | 1,986,048 | `49F7E30F147EC07450D75D235F4C4B0CF8353A3563FA882EA0BDFFBB52F245C2` |
-| `ist-v0.1.0-beta.2-win64.zip` | 1,136,087 | `D81B12EF5740F6B0AC32FE68C72A08FA36BEB65D774FBF429DBF663F167E09B8` |
+| `ist.exe` | 2,060,288 | `4764156ED28E07C2F686307244B872DDB061688FC7EEE3469EF72A6BF55D055D` |
+| `ist-v1.0.0-win64.zip` | 1,170,378 | `3F71B769C0EB8EA8B20D387C8DC7C31077188D184D410B06E7410BFEED7A5CE6` |

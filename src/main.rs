@@ -6,6 +6,7 @@ mod config;
 mod hotkey;
 mod ocr;
 mod overlay;
+mod settings_dialog;
 mod startup;
 mod translate;
 mod tray;
@@ -191,6 +192,7 @@ fn run_translate_pipeline(config: &mut AppConfig) -> Result<(), String> {
         config.source_language,
         &config.target_language,
         config.offline_mode,
+        config.gemini_api_key.as_deref(),
     )?
     else {
         return Ok(());
@@ -228,6 +230,7 @@ fn run_translate_pipeline(config: &mut AppConfig) -> Result<(), String> {
         config.source_language,
         &config.target_language,
         config.offline_mode,
+        config.gemini_api_key.as_deref(),
     )?;
 
     overlay::show_in_place_translation(&snapshot, &translation)
@@ -384,6 +387,27 @@ fn handle_tray_menu_inner(hwnd: HWND) {
                         }
                     });
                 }
+            }
+        }
+        TrayCommand::ConfigureGeminiKey => {
+            if let Some(new_key) =
+                settings_dialog::show_gemini_key_dialog(hwnd, config_snapshot.gemini_api_key.as_deref())
+            {
+                let cleared = new_key.is_none();
+                APP_STATE.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        state.config.gemini_api_key = new_key;
+                        let _ = config::save_config(&state.config);
+                        if let Some(tray) = &state.tray {
+                            let msg = if cleared {
+                                "Gemini API key cleared"
+                            } else {
+                                "Gemini API key saved"
+                            };
+                            tray.show_balloon("Gemini API Settings", msg);
+                        }
+                    }
+                });
             }
         }
         TrayCommand::CheckConnection => {

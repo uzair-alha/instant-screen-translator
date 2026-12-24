@@ -4,15 +4,17 @@ use std::sync::Once;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
-    D2D_SIZE_U,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget,
-    ID2D1SolidColorBrush, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
+    ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_PROPERTIES,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
@@ -25,12 +27,12 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromPoint, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE,
-    VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
@@ -38,8 +40,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
     ShowWindow, TranslateMessage, GWLP_USERDATA, IDC_ARROW, IDC_CROSS, IDC_HAND, LWA_ALPHA,
     MSG, SW_SHOW, WM_CHAR, WM_DESTROY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::types::{
@@ -254,6 +256,40 @@ impl D2DContext {
             Ok(format)
         }
     }
+
+    fn measure_wrapped_height(
+        &self,
+        text: &str,
+        font_size: f32,
+        style: DWRITE_FONT_STYLE,
+        width: f32,
+        min_h: f32,
+        max_h: f32,
+    ) -> f32 {
+        if text.is_empty() {
+            return min_h;
+        }
+        unsafe {
+            let Ok(fmt) = self.create_text_format_styled(font_size, false, false, true, style)
+            else {
+                return min_h;
+            };
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let wide = to_wide(text);
+            let Ok(layout) =
+                self.dwrite_factory
+                    .CreateTextLayout(&wide, &fmt, width.max(20.0), 4096.0)
+            else {
+                return min_h;
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                metrics.height.clamp(min_h, max_h)
+            } else {
+                min_h
+            }
+        }
+    }
 }
 
 /// Returns the monitor rect (in virtual-screen physical pixels) where the cursor currently is,
@@ -322,6 +358,7 @@ fn reply_placeholder(reply_src: &str) -> &'static str {
         "zh-cn" | "zh" | "zh-hans" => "在此输入文本...",
         "ko" => "여기에 텍스트를 입력하세요...",
         "ar" | "ar-sa" => "اكتب النص هنا...",
+        "en" | "en-slang" | "en-s" | "auto" => "Type text here...",
         _ => "Type text here...",
     }
 }
@@ -331,6 +368,7 @@ enum OverlayMode<'a> {
         source: SourceLanguage,
         target: String,
         offline_mode: bool,
+        gemini_api_key: Option<String>,
         dropdown: ActiveDropdown,
         dragging: bool,
         drag_start: (i32, i32),
@@ -347,6 +385,9 @@ enum OverlayMode<'a> {
         reply_input: String,
         reply_cursor: usize,
         reply_selected_all: bool,
+        input_scroll_y: f32,
+        output_scroll_y: f32,
+        follow_caret: bool,
         reply_output: String,
         reply_romanization: Option<String>,
         reply_copied: bool,
@@ -369,7 +410,7 @@ struct OverlayState<'a> {
 }
 
 impl<'a> OverlayState<'a> {
-    const PILL_W: f32 = 472.0;
+    const PILL_W: f32 = 304.0;
     const PILL_H: f32 = 40.0;
 
     fn clamp_pill_offset(monitor_rect: D2D_RECT_F, offset: (f32, f32)) -> (f32, f32) {
@@ -402,19 +443,19 @@ impl<'a> OverlayState<'a> {
             bottom: top + Self::PILL_H,
         };
         let src_btn = D2D_RECT_F {
-            left: pill.left + 28.0,
+            left: pill.left + 30.0,
             top: pill.top + 5.0,
-            right: pill.left + 170.0,
+            right: pill.left + 100.0,
             bottom: pill.bottom - 5.0,
         };
         let dst_btn = D2D_RECT_F {
-            left: pill.left + 198.0,
+            left: pill.left + 122.0,
             top: pill.top + 5.0,
-            right: pill.left + 340.0,
+            right: pill.left + 192.0,
             bottom: pill.bottom - 5.0,
         };
         let ketik_btn = D2D_RECT_F {
-            left: pill.left + 354.0,
+            left: pill.left + 208.0,
             top: pill.top + 5.0,
             right: pill.right - 8.0,
             bottom: pill.bottom - 5.0,
@@ -422,11 +463,82 @@ impl<'a> OverlayState<'a> {
         (pill, src_btn, dst_btn, ketik_btn)
     }
 
+    fn quick_reply_heights(
+        &self,
+        monitor_rect: D2D_RECT_F,
+        reply_input: &str,
+        reply_output: &str,
+        reply_romanization: Option<&str>,
+    ) -> (f32, f32) {
+        Self::quick_reply_heights_for_d2d(
+            &self.d2d,
+            monitor_rect,
+            reply_input,
+            reply_output,
+            reply_romanization,
+        )
+    }
+
+    fn quick_reply_heights_for_d2d(
+        d2d: &D2DContext,
+        monitor_rect: D2D_RECT_F,
+        reply_input: &str,
+        reply_output: &str,
+        reply_romanization: Option<&str>,
+    ) -> (f32, f32) {
+        let panel_w = 480.0_f32;
+        let input_text_w = panel_w - 28.0 - 24.0;
+        let input_h = if reply_input.is_empty() {
+            42.0_f32
+        } else {
+            let text_h = d2d.measure_wrapped_height(
+                reply_input,
+                14.0,
+                DWRITE_FONT_STYLE_NORMAL,
+                input_text_w,
+                20.0,
+                100.0,
+            );
+            (text_h + 20.0).clamp(42.0, 120.0)
+        };
+
+        let output_h = if reply_output.is_empty() {
+            0.0_f32
+        } else {
+            let out_text_w = panel_w - 28.0 - 150.0;
+            let out_h = d2d.measure_wrapped_height(
+                reply_output,
+                13.5,
+                DWRITE_FONT_STYLE_NORMAL,
+                out_text_w,
+                22.0,
+                220.0,
+            );
+            let rm_h = match reply_romanization {
+                Some(rm) => {
+                    d2d.measure_wrapped_height(
+                        rm,
+                        12.0,
+                        DWRITE_FONT_STYLE_ITALIC,
+                        out_text_w,
+                        18.0,
+                        120.0,
+                    ) + 6.0
+                }
+                None => 0.0,
+            };
+            let max_out_h = ((monitor_rect.bottom - monitor_rect.top) - 240.0).max(90.0);
+            (out_h + rm_h + 18.0).clamp(48.0, max_out_h)
+        };
+
+        (input_h, output_h)
+    }
+
     fn quick_reply_layout(
         monitor_rect: D2D_RECT_F,
         pill_offset: (f32, f32),
-        has_output: bool,
-        has_romanization: bool,
+        input_h: f32,
+        output_h: f32,
     ) -> (
         D2D_RECT_F,
         D2D_RECT_F,
@@ -439,21 +551,19 @@ impl<'a> OverlayState<'a> {
     ) {
         let (pill, _, _, _) = Self::pill_layout(monitor_rect, pill_offset);
         let panel_w = 480.0_f32;
-        let panel_h = if !has_output {
-            112.0_f32
-        } else if has_romanization {
-            216.0_f32
+        let panel_h = if output_h <= 0.0 {
+            46.0 + input_h + 14.0
         } else {
-            196.0_f32
+            46.0 + input_h + 10.0 + output_h + 14.0
         };
         let pill_center_x = (pill.left + pill.right) * 0.5;
         let min_left = monitor_rect.left + 8.0;
         let max_left = (monitor_rect.right - 8.0 - panel_w).max(min_left);
         let panel_left = (pill_center_x - panel_w * 0.5).clamp(min_left, max_left);
-        let panel_top = if pill.bottom + 10.0 + panel_h <= monitor_rect.bottom - 8.0 {
-            pill.bottom + 10.0
+        let panel_top = if pill.bottom + 20.0 + panel_h <= monitor_rect.bottom - 8.0 {
+            pill.bottom + 20.0
         } else {
-            (pill.top - 10.0 - panel_h).max(monitor_rect.top + 8.0)
+            (pill.top - 20.0 - panel_h).max(monitor_rect.top + 8.0)
         };
         let panel = D2D_RECT_F {
             left: panel_left,
@@ -483,16 +593,16 @@ impl<'a> OverlayState<'a> {
             left: panel.left + 14.0,
             top: panel.top + 46.0,
             right: panel.right - 14.0,
-            bottom: panel.top + 92.0,
+            bottom: panel.top + 46.0 + input_h,
         };
         let output_box = D2D_RECT_F {
             left: panel.left + 14.0,
-            top: panel.top + 102.0,
+            top: input_box.bottom + 10.0,
             right: panel.right - 14.0,
             bottom: panel.bottom - 14.0,
         };
         let copy_btn = D2D_RECT_F {
-            left: output_box.right - 66.0,
+            left: output_box.right - 92.0,
             top: output_box.top + 8.0,
             right: output_box.right - 8.0,
             bottom: output_box.top + 34.0,
@@ -518,7 +628,7 @@ impl<'a> OverlayState<'a> {
     fn dropdown_item_rects(anchor_btn: D2D_RECT_F, count: usize) -> Vec<D2D_RECT_F> {
         let item_h = 32.0_f32;
         let top_start = anchor_btn.bottom + 8.0;
-        let width = (anchor_btn.right - anchor_btn.left).max(168.0);
+        let width = (anchor_btn.right - anchor_btn.left).max(182.0);
         (0..count)
             .map(|i| D2D_RECT_F {
                 left: anchor_btn.left,
@@ -535,6 +645,7 @@ impl<'a> OverlayState<'a> {
             monitor_rect,
             pill_offset,
             reply_open,
+            reply_input,
             reply_output,
             reply_romanization,
             ..
@@ -547,13 +658,14 @@ impl<'a> OverlayState<'a> {
             return true;
         }
         if *reply_open {
+            let (input_h, output_h) = self.quick_reply_heights(
+                *monitor_rect,
+                reply_input,
+                reply_output,
+                reply_romanization.as_deref(),
+            );
             let (panel, reply_src_btn, _, reply_dst_btn, _, _, _, _) =
-                Self::quick_reply_layout(
-                    *monitor_rect,
-                    *pill_offset,
-                    !reply_output.is_empty(),
-                    reply_romanization.is_some(),
-                );
+                Self::quick_reply_layout(*monitor_rect, *pill_offset, input_h, output_h);
             if point_in_rect(x, y, panel) {
                 return true;
             }
@@ -627,16 +739,6 @@ impl<'a> OverlayState<'a> {
                     monitor_rect,
                     pill_offset,
                     reply_open,
-                    reply_src,
-                    reply_dst,
-                    reply_input,
-                    reply_cursor,
-                    reply_selected_all,
-                    reply_output,
-                    reply_romanization,
-                    reply_copied,
-                    reply_is_offline,
-                    caret_visible,
                     ..
                 } => {
                     if let Ok(dim_brush) = self.d2d.create_brush(D2D1_COLOR_F {
@@ -690,24 +792,6 @@ impl<'a> OverlayState<'a> {
                         *reply_open,
                         *hover_pos,
                     );
-                    if *reply_open {
-                        self.draw_quick_reply_panel(
-                            *monitor_rect,
-                            *pill_offset,
-                            *dropdown,
-                            reply_src,
-                            reply_dst,
-                            reply_input,
-                            *reply_cursor,
-                            *reply_selected_all,
-                            reply_output,
-                            reply_romanization.as_deref(),
-                            *reply_copied,
-                            *reply_is_offline,
-                            *caret_visible,
-                            *hover_pos,
-                        );
-                    }
                 }
                 OverlayMode::InPlace {
                     translation,
@@ -729,6 +813,73 @@ impl<'a> OverlayState<'a> {
                 }
             }
 
+            if let OverlayMode::Select {
+                source,
+                target: target_lang,
+                dropdown,
+                hover_pos,
+                monitor_rect,
+                pill_offset,
+                reply_open,
+                reply_src,
+                reply_dst,
+                reply_input,
+                reply_cursor,
+                reply_selected_all,
+                input_scroll_y,
+                output_scroll_y,
+                follow_caret,
+                reply_output,
+                reply_romanization,
+                reply_copied,
+                reply_is_offline,
+                caret_visible,
+                offline_mode,
+                gemini_api_key,
+                ..
+            } = &mut self.mode
+            {
+                if *reply_open {
+                    let ai_active = !*offline_mode
+                        && gemini_api_key
+                            .as_deref()
+                            .is_some_and(|k| !k.trim().is_empty())
+                        && (matches!(reply_src.as_str(), "en-slang" | "en-s")
+                            || matches!(reply_dst.as_str(), "en-slang" | "en-s"));
+                    Self::draw_quick_reply_panel_with_d2d(
+                        &self.d2d,
+                        *monitor_rect,
+                        *pill_offset,
+                        *dropdown,
+                        reply_src,
+                        reply_dst,
+                        reply_input,
+                        *reply_cursor,
+                        *reply_selected_all,
+                        input_scroll_y,
+                        output_scroll_y,
+                        follow_caret,
+                        reply_output,
+                        reply_romanization.as_deref(),
+                        *reply_copied,
+                        *reply_is_offline,
+                        ai_active,
+                        *caret_visible,
+                        *hover_pos,
+                    );
+                }
+
+                Self::draw_pill_dropdown(
+                    &self.d2d,
+                    *monitor_rect,
+                    *pill_offset,
+                    *source,
+                    target_lang,
+                    *dropdown,
+                    *hover_pos,
+                );
+            }
+
             let _ = target.EndDraw(None, None);
         }
     }
@@ -748,10 +899,10 @@ impl<'a> OverlayState<'a> {
             let (pill, src_btn, dst_btn, ketik_btn) = Self::pill_layout(monitor_rect, pill_offset);
 
             let Ok(bg_brush) = self.d2d.create_brush(D2D1_COLOR_F {
-                r: 0.09,
-                g: 0.10,
-                b: 0.13,
-                a: 0.92,
+                r: 0.071,
+                g: 0.078,
+                b: 0.102,
+                a: 0.99,
             }) else {
                 return;
             };
@@ -759,7 +910,7 @@ impl<'a> OverlayState<'a> {
                 r: 1.0,
                 g: 1.0,
                 b: 1.0,
-                a: 0.18,
+                a: 0.15,
             }) else {
                 return;
             };
@@ -767,15 +918,23 @@ impl<'a> OverlayState<'a> {
                 r: 1.0,
                 g: 1.0,
                 b: 1.0,
-                a: 0.12,
+                a: 0.10,
             }) else {
                 return;
             };
             let Ok(active_brush) = self.d2d.create_brush(D2D1_COLOR_F {
-                r: 0.29,
-                g: 0.62,
-                b: 1.0,
-                a: 0.25,
+                r: 0.055,
+                g: 0.647,
+                b: 0.914,
+                a: 0.28,
+            }) else {
+                return;
+            };
+            let Ok(ketik_active_brush) = self.d2d.create_brush(D2D1_COLOR_F {
+                r: 0.055,
+                g: 0.647,
+                b: 0.914,
+                a: 0.92,
             }) else {
                 return;
             };
@@ -798,8 +957,8 @@ impl<'a> OverlayState<'a> {
 
             let pill_rr = D2D1_ROUNDED_RECT {
                 rect: pill,
-                radiusX: 20.0,
-                radiusY: 20.0,
+                radiusX: 12.0,
+                radiusY: 12.0,
             };
             target.FillRoundedRectangle(&pill_rr, &bg_brush);
             target.DrawRoundedRectangle(&pill_rr, &border_brush, 1.0, None);
@@ -808,8 +967,8 @@ impl<'a> OverlayState<'a> {
             {
                 let rr = D2D1_ROUNDED_RECT {
                     rect: src_btn,
-                    radiusX: 14.0,
-                    radiusY: 14.0,
+                    radiusX: 8.0,
+                    radiusY: 8.0,
                 };
                 target.FillRoundedRectangle(
                     &rr,
@@ -825,8 +984,8 @@ impl<'a> OverlayState<'a> {
             {
                 let rr = D2D1_ROUNDED_RECT {
                     rect: dst_btn,
-                    radiusX: 14.0,
-                    radiusY: 14.0,
+                    radiusX: 8.0,
+                    radiusY: 8.0,
                 };
                 target.FillRoundedRectangle(
                     &rr,
@@ -845,15 +1004,7 @@ impl<'a> OverlayState<'a> {
                     right: pill.left + 26.0,
                     bottom: pill.bottom,
                 };
-                let grip = to_wide("⋮⋮");
-                target.DrawText(
-                    &grip,
-                    &fmt,
-                    &grip_rect,
-                    &muted_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                );
+                Self::draw_grip_dots(target, grip_rect, &muted_brush);
 
                 let src_label = to_wide(&format!("{} ▾", source.short_name()));
                 target.DrawText(
@@ -871,15 +1022,7 @@ impl<'a> OverlayState<'a> {
                     right: dst_btn.left,
                     bottom: pill.bottom,
                 };
-                let arrow = to_wide("→");
-                target.DrawText(
-                    &arrow,
-                    &fmt,
-                    &arrow_rect,
-                    &muted_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                );
+                Self::draw_arrow_right(target, arrow_rect, &muted_brush);
 
                 let dst_lang = TargetLanguage::from_code(target_code);
                 let dst_label = to_wide(&format!("{} ▾", dst_lang.short_name()));
@@ -893,7 +1036,7 @@ impl<'a> OverlayState<'a> {
                 );
 
                 // Divider before Ketik button
-                let div_x = pill.left + 347.0;
+                let div_x = pill.left + 200.0;
                 target.DrawLine(
                     D2D_POINT_2F {
                         x: div_x,
@@ -911,102 +1054,170 @@ impl<'a> OverlayState<'a> {
                 if reply_open || point_in_rect(hover_pos.0, hover_pos.1, ketik_btn) {
                     let rr = D2D1_ROUNDED_RECT {
                         rect: ketik_btn,
-                        radiusX: 14.0,
-                        radiusY: 14.0,
+                        radiusX: 8.0,
+                        radiusY: 8.0,
                     };
                     target.FillRoundedRectangle(
                         &rr,
                         if reply_open {
-                            &active_brush
+                            &ketik_active_brush
                         } else {
                             &hover_brush
                         },
                     );
                 }
 
-                let ketik_label = to_wide("✎ Ketik");
-                target.DrawText(
-                    &ketik_label,
-                    &fmt,
-                    &ketik_btn,
-                    &text_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                );
-            }
+                let group_left = (ketik_btn.left + ketik_btn.right - 52.0) * 0.5;
+                let icon_cx = group_left + 5.0;
+                let icon_cy = (ketik_btn.top + ketik_btn.bottom) * 0.5;
+                Self::draw_pencil_icon(target, icon_cx, icon_cy, &text_brush);
 
-            // Dropdown list if open
-            let items: Vec<(&str, bool)> = match dropdown {
-                ActiveDropdown::Source => SourceLanguage::ALL
-                    .iter()
-                    .map(|l| (l.display_name(), *l == source))
-                    .collect(),
-                ActiveDropdown::Target => TargetLanguage::ALL
-                    .iter()
-                    .map(|l| (l.display_name(), l.as_code() == target_code))
-                    .collect(),
-                _ => Vec::new(),
+                if let Ok(ketik_fmt) = self.d2d.create_text_format(13.5, true, false) {
+                    let ketik_text_rect = D2D_RECT_F {
+                        left: group_left + 14.0,
+                        top: ketik_btn.top,
+                        right: ketik_btn.right - 4.0,
+                        bottom: ketik_btn.bottom,
+                    };
+                    let ketik_label = to_wide("Ketik");
+                    target.DrawText(
+                        &ketik_label,
+                        &ketik_fmt,
+                        &ketik_text_rect,
+                        &text_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+        }
+    }
+
+    fn draw_pill_dropdown(
+        d2d: &D2DContext,
+        monitor_rect: D2D_RECT_F,
+        pill_offset: (f32, f32),
+        source: SourceLanguage,
+        target_code: &str,
+        dropdown: ActiveDropdown,
+        hover_pos: (f32, f32),
+    ) {
+        let items: Vec<(&str, bool)> = match dropdown {
+            ActiveDropdown::Source => SourceLanguage::ALL
+                .iter()
+                .map(|l| (l.display_name(), *l == source))
+                .collect(),
+            ActiveDropdown::Target => TargetLanguage::ALL
+                .iter()
+                .map(|l| (l.display_name(), l.as_code() == target_code))
+                .collect(),
+            _ => return,
+        };
+        if items.is_empty() {
+            return;
+        }
+
+        unsafe {
+            let target = &d2d.target;
+            let (_, src_btn, dst_btn, _) = Self::pill_layout(monitor_rect, pill_offset);
+            let Ok(bg_brush) = d2d.create_brush(D2D1_COLOR_F {
+                r: 0.071,
+                g: 0.078,
+                b: 0.102,
+                a: 0.99,
+            }) else {
+                return;
+            };
+            let Ok(border_brush) = d2d.create_brush(D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.15,
+            }) else {
+                return;
+            };
+            let Ok(hover_brush) = d2d.create_brush(D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.10,
+            }) else {
+                return;
+            };
+            let Ok(active_brush) = d2d.create_brush(D2D1_COLOR_F {
+                r: 0.055,
+                g: 0.647,
+                b: 0.914,
+                a: 0.28,
+            }) else {
+                return;
+            };
+            let Ok(text_brush) = d2d.create_brush(D2D1_COLOR_F {
+                r: 0.96,
+                g: 0.97,
+                b: 0.99,
+                a: 1.0,
+            }) else {
+                return;
             };
 
-            if !items.is_empty() {
-                let anchor = if dropdown == ActiveDropdown::Source {
-                    src_btn
-                } else {
-                    dst_btn
+            let anchor = if dropdown == ActiveDropdown::Source {
+                src_btn
+            } else {
+                dst_btn
+            };
+            let rects = Self::dropdown_item_rects(anchor, items.len());
+            if let (Some(first), Some(last)) = (rects.first(), rects.last()) {
+                let container = D2D_RECT_F {
+                    left: first.left - 4.0,
+                    top: first.top - 4.0,
+                    right: first.right + 4.0,
+                    bottom: last.bottom + 4.0,
                 };
-                let rects = Self::dropdown_item_rects(anchor, items.len());
-                if let (Some(first), Some(last)) = (rects.first(), rects.last()) {
-                    let container = D2D_RECT_F {
-                        left: first.left - 4.0,
-                        top: first.top - 4.0,
-                        right: first.right + 4.0,
-                        bottom: last.bottom + 4.0,
-                    };
-                    let container_rr = D2D1_ROUNDED_RECT {
-                        rect: container,
-                        radiusX: 10.0,
-                        radiusY: 10.0,
-                    };
-                    target.FillRoundedRectangle(&container_rr, &bg_brush);
-                    target.DrawRoundedRectangle(&container_rr, &border_brush, 1.0, None);
-                }
+                let container_rr = D2D1_ROUNDED_RECT {
+                    rect: container,
+                    radiusX: 10.0,
+                    radiusY: 10.0,
+                };
+                target.FillRoundedRectangle(&container_rr, &bg_brush);
+                target.DrawRoundedRectangle(&container_rr, &border_brush, 1.0, None);
+            }
 
-                if let Ok(item_fmt) = self.d2d.create_text_format(13.0, false, false) {
-                    for (idx, ((label, is_selected), rect)) in
-                        items.iter().zip(rects.iter()).enumerate()
-                    {
-                        let _ = idx;
-                        if *is_selected {
-                            let rr = D2D1_ROUNDED_RECT {
-                                rect: *rect,
-                                radiusX: 6.0,
-                                radiusY: 6.0,
-                            };
-                            target.FillRoundedRectangle(&rr, &active_brush);
-                        } else if point_in_rect(hover_pos.0, hover_pos.1, *rect) {
-                            let rr = D2D1_ROUNDED_RECT {
-                                rect: *rect,
-                                radiusX: 6.0,
-                                radiusY: 6.0,
-                            };
-                            target.FillRoundedRectangle(&rr, &hover_brush);
-                        }
-                        let padded = D2D_RECT_F {
-                            left: rect.left + 10.0,
-                            top: rect.top,
-                            right: rect.right - 8.0,
-                            bottom: rect.bottom,
+            if let Ok(item_fmt) = d2d.create_text_format(13.0, false, false) {
+                for (idx, ((label, is_selected), rect)) in
+                    items.iter().zip(rects.iter()).enumerate()
+                {
+                    let _ = idx;
+                    if *is_selected {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: *rect,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
                         };
-                        let w = to_wide(label);
-                        target.DrawText(
-                            &w,
-                            &item_fmt,
-                            &padded,
-                            &text_brush,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                        );
+                        target.FillRoundedRectangle(&rr, &active_brush);
+                    } else if point_in_rect(hover_pos.0, hover_pos.1, *rect) {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: *rect,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        };
+                        target.FillRoundedRectangle(&rr, &hover_brush);
                     }
+                    let padded = D2D_RECT_F {
+                        left: rect.left + 10.0,
+                        top: rect.top,
+                        right: rect.right - 8.0,
+                        bottom: rect.bottom,
+                    };
+                    let w = to_wide(label);
+                    target.DrawText(
+                        &w,
+                        &item_fmt,
+                        &padded,
+                        &text_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                    );
                 }
             }
         }
@@ -1198,9 +1409,378 @@ impl<'a> OverlayState<'a> {
         }
     }
 
+    unsafe fn draw_scrollbar_thumb(
+        target: &ID2D1HwndRenderTarget,
+        box_rect: D2D_RECT_F,
+        total_h: f32,
+        visible_h: f32,
+        scroll_y: f32,
+        brush: &ID2D1SolidColorBrush,
+    ) {
+        if total_h <= visible_h + 1.0 {
+            return;
+        }
+        let top = box_rect.top + 6.0;
+        let bottom = box_rect.bottom - 6.0;
+        let track_h = (bottom - top).max(12.0);
+        let thumb_h = ((visible_h / total_h) * track_h).clamp(16.0, track_h);
+        let max_scroll = (total_h - visible_h).max(1.0);
+        let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
+        let thumb_top = top + frac * (track_h - thumb_h);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: box_rect.right - 7.0,
+                top: thumb_top,
+                right: box_rect.right - 3.0,
+                bottom: thumb_top + thumb_h,
+            },
+            radiusX: 2.0,
+            radiusY: 2.0,
+        };
+        target.FillRoundedRectangle(&rr, brush);
+    }
+
+    unsafe fn draw_grip_dots(
+        target: &ID2D1HwndRenderTarget,
+        rect: D2D_RECT_F,
+        brush: &ID2D1SolidColorBrush,
+    ) {
+        let cx = (rect.left + rect.right) * 0.5;
+        let cy = (rect.top + rect.bottom) * 0.5;
+        for row in -1..=1 {
+            for col in [-1, 1] {
+                let x = cx + (col as f32) * 2.2;
+                let y = cy + (row as f32) * 4.5;
+                let ellipse = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x, y },
+                    radiusX: 1.2,
+                    radiusY: 1.2,
+                };
+                target.FillEllipse(&ellipse, brush);
+            }
+        }
+    }
+
+    unsafe fn draw_arrow_right(
+        target: &ID2D1HwndRenderTarget,
+        rect: D2D_RECT_F,
+        brush: &ID2D1SolidColorBrush,
+    ) {
+        let cx = (rect.left + rect.right) * 0.5;
+        let cy = (rect.top + rect.bottom) * 0.5;
+        let x0 = cx - 5.5;
+        let x1 = cx + 5.5;
+        target.DrawLine(
+            D2D_POINT_2F { x: x0, y: cy },
+            D2D_POINT_2F { x: x1, y: cy },
+            brush,
+            1.5,
+            None,
+        );
+        target.DrawLine(
+            D2D_POINT_2F {
+                x: x1 - 3.8,
+                y: cy - 3.5,
+            },
+            D2D_POINT_2F { x: x1, y: cy },
+            brush,
+            1.5,
+            None,
+        );
+        target.DrawLine(
+            D2D_POINT_2F {
+                x: x1 - 3.8,
+                y: cy + 3.5,
+            },
+            D2D_POINT_2F { x: x1, y: cy },
+            brush,
+            1.5,
+            None,
+        );
+    }
+
+    unsafe fn draw_swap_arrows(
+        target: &ID2D1HwndRenderTarget,
+        rect: D2D_RECT_F,
+        brush: &ID2D1SolidColorBrush,
+    ) {
+        let cx = (rect.left + rect.right) * 0.5;
+        let cy = (rect.top + rect.bottom) * 0.5;
+        let x0 = cx - 5.5;
+        let x1 = cx + 5.5;
+        let yt = cy - 2.8;
+        let yb = cy + 2.8;
+        // Top arrow pointing right
+        target.DrawLine(
+            D2D_POINT_2F { x: x0, y: yt },
+            D2D_POINT_2F { x: x1, y: yt },
+            brush,
+            1.4,
+            None,
+        );
+        target.DrawLine(
+            D2D_POINT_2F {
+                x: x1 - 3.0,
+                y: yt - 2.8,
+            },
+            D2D_POINT_2F { x: x1, y: yt },
+            brush,
+            1.4,
+            None,
+        );
+        // Bottom arrow pointing left
+        target.DrawLine(
+            D2D_POINT_2F { x: x0, y: yb },
+            D2D_POINT_2F { x: x1, y: yb },
+            brush,
+            1.4,
+            None,
+        );
+        target.DrawLine(
+            D2D_POINT_2F {
+                x: x0 + 3.0,
+                y: yb + 2.8,
+            },
+            D2D_POINT_2F { x: x0, y: yb },
+            brush,
+            1.4,
+            None,
+        );
+    }
+
+    unsafe fn draw_pencil_icon(
+        target: &ID2D1HwndRenderTarget,
+        cx: f32,
+        cy: f32,
+        brush: &ID2D1SolidColorBrush,
+    ) {
+        // Crisp 45-deg pencil body + nib
+        target.DrawLine(
+            D2D_POINT_2F {
+                x: cx - 3.2,
+                y: cy + 3.2,
+            },
+            D2D_POINT_2F {
+                x: cx + 3.8,
+                y: cy - 3.8,
+            },
+            brush,
+            2.2,
+            None,
+        );
+        target.DrawLine(
+            D2D_POINT_2F {
+                x: cx - 4.8,
+                y: cy + 4.8,
+            },
+            D2D_POINT_2F {
+                x: cx - 2.8,
+                y: cy + 2.8,
+            },
+            brush,
+            1.3,
+            None,
+        );
+    }
+
+    unsafe fn draw_speaker_icon(
+        factory: &ID2D1Factory,
+        target: &ID2D1HwndRenderTarget,
+        rect: D2D_RECT_F,
+        brush: &ID2D1SolidColorBrush,
+        enabled: bool,
+    ) {
+        let cx = (rect.left + rect.right) * 0.5 - 1.5;
+        let cy = (rect.top + rect.bottom) * 0.5;
+        if let Ok(geom) = factory.CreatePathGeometry() {
+            if let Ok(sink) = geom.Open() {
+                sink.BeginFigure(
+                    D2D_POINT_2F {
+                        x: cx - 5.5,
+                        y: cy - 2.5,
+                    },
+                    D2D1_FIGURE_BEGIN_FILLED,
+                );
+                sink.AddLine(D2D_POINT_2F {
+                    x: cx - 2.5,
+                    y: cy - 2.5,
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: cx + 1.5,
+                    y: cy - 5.5,
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: cx + 1.5,
+                    y: cy + 5.5,
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: cx - 2.5,
+                    y: cy + 2.5,
+                });
+                sink.AddLine(D2D_POINT_2F {
+                    x: cx - 5.5,
+                    y: cy + 2.5,
+                });
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                if sink.Close().is_ok() {
+                    target.FillGeometry(&geom, brush, None);
+                }
+            }
+        }
+        if enabled {
+            if let Ok(wave) = factory.CreatePathGeometry() {
+                if let Ok(sink) = wave.Open() {
+                    sink.BeginFigure(
+                        D2D_POINT_2F {
+                            x: cx + 3.5,
+                            y: cy - 3.0,
+                        },
+                        D2D1_FIGURE_BEGIN_HOLLOW,
+                    );
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: D2D_POINT_2F {
+                            x: cx + 5.5,
+                            y: cy - 1.2,
+                        },
+                        point2: D2D_POINT_2F {
+                            x: cx + 5.5,
+                            y: cy + 1.2,
+                        },
+                        point3: D2D_POINT_2F {
+                            x: cx + 3.5,
+                            y: cy + 3.0,
+                        },
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                    sink.BeginFigure(
+                        D2D_POINT_2F {
+                            x: cx + 5.5,
+                            y: cy - 5.2,
+                        },
+                        D2D1_FIGURE_BEGIN_HOLLOW,
+                    );
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: D2D_POINT_2F {
+                            x: cx + 8.5,
+                            y: cy - 2.0,
+                        },
+                        point2: D2D_POINT_2F {
+                            x: cx + 8.5,
+                            y: cy + 2.0,
+                        },
+                        point3: D2D_POINT_2F {
+                            x: cx + 5.5,
+                            y: cy + 5.2,
+                        },
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+
+                    if sink.Close().is_ok() {
+                        target.DrawGeometry(&wave, brush, 1.4, None);
+                    }
+                }
+            }
+        } else {
+            target.DrawLine(
+                D2D_POINT_2F {
+                    x: rect.left + 7.0,
+                    y: rect.bottom - 6.0,
+                },
+                D2D_POINT_2F {
+                    x: rect.right - 7.0,
+                    y: rect.top + 6.0,
+                },
+                brush,
+                1.6,
+                None,
+            );
+        }
+    }
+
+    unsafe fn draw_copy_icon(
+        target: &ID2D1HwndRenderTarget,
+        cx: f32,
+        cy: f32,
+        brush: &ID2D1SolidColorBrush,
+    ) {
+        let front = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: cx - 3.5,
+                top: cy - 2.0,
+                right: cx + 2.5,
+                bottom: cy + 5.0,
+            },
+            radiusX: 1.2,
+            radiusY: 1.2,
+        };
+        target.DrawRoundedRectangle(&front, brush, 1.3, None);
+        // Back sheet L-shape (top & right edges)
+        target.DrawLine(
+            D2D_POINT_2F {
+                x: cx - 1.5,
+                y: cy - 4.2,
+            },
+            D2D_POINT_2F {
+                x: cx + 4.5,
+                y: cy - 4.2,
+            },
+            brush,
+            1.3,
+            None,
+        );
+        target.DrawLine(
+            D2D_POINT_2F {
+                x: cx + 4.5,
+                y: cy - 4.2,
+            },
+            D2D_POINT_2F {
+                x: cx + 4.5,
+                y: cy + 2.8,
+            },
+            brush,
+            1.3,
+            None,
+        );
+    }
+
+    unsafe fn draw_checkmark_icon(
+        target: &ID2D1HwndRenderTarget,
+        cx: f32,
+        cy: f32,
+        brush: &ID2D1SolidColorBrush,
+    ) {
+        target.DrawLine(
+            D2D_POINT_2F {
+                x: cx - 3.5,
+                y: cy + 0.2,
+            },
+            D2D_POINT_2F {
+                x: cx - 1.0,
+                y: cy + 2.8,
+            },
+            brush,
+            1.6,
+            None,
+        );
+        target.DrawLine(
+            D2D_POINT_2F {
+                x: cx - 1.0,
+                y: cy + 2.8,
+            },
+            D2D_POINT_2F {
+                x: cx + 4.0,
+                y: cy - 2.8,
+            },
+            brush,
+            1.6,
+            None,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn draw_quick_reply_panel(
-        &self,
+    fn draw_quick_reply_panel_with_d2d(
+        d2d: &D2DContext,
         monitor_rect: D2D_RECT_F,
         pill_offset: (f32, f32),
         dropdown: ActiveDropdown,
@@ -1209,16 +1789,27 @@ impl<'a> OverlayState<'a> {
         reply_input: &str,
         reply_cursor: usize,
         reply_selected_all: bool,
+        input_scroll_y: &mut f32,
+        output_scroll_y: &mut f32,
+        follow_caret: &mut bool,
         reply_output: &str,
         reply_romanization: Option<&str>,
         reply_copied: bool,
         reply_is_offline: bool,
+        ai_active: bool,
         caret_visible: bool,
         hover_pos: (f32, f32),
     ) {
         unsafe {
-            let target = &self.d2d.target;
+            let target = &d2d.target;
             let has_output = !reply_output.is_empty();
+            let (input_h, output_h) = Self::quick_reply_heights_for_d2d(
+                d2d,
+                monitor_rect,
+                reply_input,
+                reply_output,
+                reply_romanization,
+            );
             let (
                 panel,
                 reply_src_btn,
@@ -1228,41 +1819,64 @@ impl<'a> OverlayState<'a> {
                 speak_btn,
                 copy_btn,
                 output_box,
-            ) = Self::quick_reply_layout(
-                monitor_rect,
-                pill_offset,
-                has_output,
-                reply_romanization.is_some(),
-            );
+            ) = Self::quick_reply_layout(monitor_rect, pill_offset, input_h, output_h);
 
             let (
                 Ok(bg_brush),
                 Ok(border_brush),
+                Ok(inner_border_brush),
+                Ok(input_border_brush),
                 Ok(box_brush),
                 Ok(accent_brush),
+                Ok(accent_hover_brush),
                 Ok(hover_brush),
+                Ok(copy_bg_brush),
+                Ok(copy_hover_brush),
+                Ok(copy_border_brush),
+                Ok(copied_bg_brush),
+                Ok(copied_hover_brush),
+                Ok(copied_border_brush),
                 Ok(select_brush),
                 Ok(text_brush),
                 Ok(muted_brush),
                 Ok(green_brush),
+                Ok(amber_brush),
+                Ok(ai_fill_brush),
+                Ok(amber_fill_brush),
+                Ok(keycap_brush),
+                Ok(scroll_brush),
             ) = (
-                self.d2d.create_brush(D2D1_COLOR_F { r: 0.09, g: 0.10, b: 0.13, a: 0.95 }),
-                self.d2d.create_brush(D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.18 }),
-                self.d2d.create_brush(D2D1_COLOR_F { r: 0.14, g: 0.16, b: 0.21, a: 0.95 }),
-                self.d2d.create_brush(D2D1_COLOR_F { r: 0.29, g: 0.62, b: 1.0, a: 0.85 }),
-                self.d2d.create_brush(D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.14 }),
-                self.d2d.create_brush(D2D1_COLOR_F { r: 0.29, g: 0.62, b: 1.0, a: 0.30 }),
-                self.d2d.create_brush(D2D1_COLOR_F { r: 0.96, g: 0.97, b: 0.99, a: 1.0 }),
-                self.d2d.create_brush(D2D1_COLOR_F { r: 0.62, g: 0.67, b: 0.76, a: 1.0 }),
-                self.d2d.create_brush(D2D1_COLOR_F { r: 0.35, g: 0.86, b: 0.58, a: 1.0 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 0.071, g: 0.078, b: 0.102, a: 0.99 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.15 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.16 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 0.043, g: 0.051, b: 0.071, a: 0.99 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 0.055, g: 0.647, b: 0.914, a: 0.92 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 0.220, g: 0.741, b: 0.973, a: 0.95 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.06 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.12 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.12 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 0.204, g: 0.827, b: 0.600, a: 0.16 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 0.204, g: 0.827, b: 0.600, a: 0.24 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 0.204, g: 0.827, b: 0.600, a: 0.45 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 0.055, g: 0.647, b: 0.914, a: 0.28 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 0.96, g: 0.97, b: 0.99, a: 1.0 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 0.62, g: 0.67, b: 0.76, a: 1.0 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 0.204, g: 0.827, b: 0.600, a: 1.0 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 0.984, g: 0.749, b: 0.141, a: 1.0 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 0.055, g: 0.647, b: 0.914, a: 0.18 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 0.984, g: 0.749, b: 0.141, a: 0.16 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }),
+                d2d.create_brush(D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.22 }),
             ) else {
                 return;
             };
 
             let panel_rr = D2D1_ROUNDED_RECT {
                 rect: panel,
-                radiusX: 14.0,
-                radiusY: 14.0,
+                radiusX: 12.0,
+                radiusY: 12.0,
             };
             target.FillRoundedRectangle(&panel_rr, &bg_brush);
             target.DrawRoundedRectangle(&panel_rr, &border_brush, 1.0, None);
@@ -1302,7 +1916,7 @@ impl<'a> OverlayState<'a> {
             );
             target.DrawRoundedRectangle(&dst_rr, &border_brush, 1.0, None);
 
-            if let Ok(fmt_center) = self.d2d.create_text_format(12.5, true, true) {
+            if let Ok(fmt_center) = d2d.create_text_format(12.5, true, true) {
                 let src_lbl = to_wide(&format!("{} ▾", reply_code_short(reply_src)));
                 target.DrawText(
                     &src_lbl,
@@ -1338,38 +1952,136 @@ impl<'a> OverlayState<'a> {
                 },
             );
             target.DrawRoundedRectangle(&swap_rr, &border_brush, 1.0, None);
-            if let Ok(fmt_center) = self.d2d.create_text_format(13.5, true, true) {
-                let swap_lbl = to_wide("⇄");
-                target.DrawText(
-                    &swap_lbl,
-                    &fmt_center,
-                    &swap_btn,
-                    if reply_src.eq_ignore_ascii_case("auto") {
-                        &muted_brush
-                    } else {
-                        &text_brush
-                    },
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                );
-            }
+            Self::draw_swap_arrows(
+                target,
+                swap_btn,
+                if reply_src.eq_ignore_ascii_case("auto") {
+                    &muted_brush
+                } else {
+                    &text_brush
+                },
+            );
 
-            if let Ok(fmt_hint) = self.d2d.create_text_format(11.0, false, false) {
-                let hint_rect = D2D_RECT_F {
-                    left: reply_dst_btn.right + 12.0,
-                    top: panel.top + 10.0,
-                    right: panel.right - 14.0,
-                    bottom: panel.top + 38.0,
+            // Header right: micro status badge (Offline / AI) + keycap shortcut badges
+            let mut x = reply_dst_btn.right + 10.0;
+            let row_top = panel.top + 14.0;
+            let row_bottom = panel.top + 34.0;
+            if let (Ok(fmt_badge), Ok(fmt_hint)) = (
+                d2d.create_text_format(10.5, true, true),
+                d2d.create_text_format(10.5, false, false),
+            ) {
+                if reply_is_offline || ai_active {
+                    let (badge_w, label, fill_b, stroke_b, text_b) = if reply_is_offline {
+                        (48.0, "Offline", &amber_fill_brush, &amber_brush, &amber_brush)
+                    } else {
+                        (26.0, "AI", &ai_fill_brush, &accent_brush, &accent_hover_brush)
+                    };
+                    let badge_rect = D2D_RECT_F {
+                        left: x,
+                        top: row_top,
+                        right: x + badge_w,
+                        bottom: row_bottom,
+                    };
+                    let badge_rr = D2D1_ROUNDED_RECT {
+                        rect: badge_rect,
+                        radiusX: 5.0,
+                        radiusY: 5.0,
+                    };
+                    target.FillRoundedRectangle(&badge_rr, fill_b);
+                    target.DrawRoundedRectangle(&badge_rr, stroke_b, 0.9, None);
+                    let w = to_wide(label);
+                    target.DrawText(
+                        &w,
+                        &fmt_badge,
+                        &badge_rect,
+                        text_b,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    x += badge_w + 8.0;
+                }
+
+                // [Enter] Translate · [Esc] Close
+                let draw_keycap = |kx: f32, kw: f32, lbl: &str| {
+                    let r = D2D_RECT_F {
+                        left: kx,
+                        top: row_top + 1.0,
+                        right: kx + kw,
+                        bottom: row_bottom - 1.0,
+                    };
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: r,
+                        radiusX: 4.0,
+                        radiusY: 4.0,
+                    };
+                    target.FillRoundedRectangle(&rr, &keycap_brush);
+                    target.DrawRoundedRectangle(&rr, &border_brush, 0.8, None);
+                    let w = to_wide(lbl);
+                    target.DrawText(
+                        &w,
+                        &fmt_badge,
+                        &r,
+                        &text_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                    );
                 };
-                let hint_lbl = to_wide("Enter: Translate & Copy  •  Esc: Close");
-                target.DrawText(
-                    &hint_lbl,
-                    &fmt_hint,
-                    &hint_rect,
-                    &muted_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                );
+
+                let group_w = 164.0;
+                if x + group_w <= panel.right - 12.0 {
+                    let mut kx = panel.right - 14.0 - group_w;
+                    draw_keycap(kx, 36.0, "Enter");
+                    kx += 40.0;
+                    let t_rect = D2D_RECT_F {
+                        left: kx,
+                        top: row_top,
+                        right: kx + 48.0,
+                        bottom: row_bottom,
+                    };
+                    let t_w = to_wide("Translate");
+                    target.DrawText(
+                        &t_w,
+                        &fmt_hint,
+                        &t_rect,
+                        &muted_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    kx += 51.0;
+                    let dot_rect = D2D_RECT_F {
+                        left: kx,
+                        top: row_top,
+                        right: kx + 8.0,
+                        bottom: row_bottom,
+                    };
+                    let dot_w = to_wide("·");
+                    target.DrawText(
+                        &dot_w,
+                        &fmt_hint,
+                        &dot_rect,
+                        &muted_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    kx += 9.0;
+                    draw_keycap(kx, 26.0, "Esc");
+                    kx += 30.0;
+                    let c_rect = D2D_RECT_F {
+                        left: kx,
+                        top: row_top,
+                        right: panel.right - 10.0,
+                        bottom: row_bottom,
+                    };
+                    let c_w = to_wide("Close");
+                    target.DrawText(
+                        &c_w,
+                        &fmt_hint,
+                        &c_rect,
+                        &muted_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
             }
 
             // Input box
@@ -1379,19 +2091,22 @@ impl<'a> OverlayState<'a> {
                 radiusY: 8.0,
             };
             target.FillRoundedRectangle(&input_rr, &box_brush);
-            target.DrawRoundedRectangle(&input_rr, &accent_brush, 1.2, None);
+            target.DrawRoundedRectangle(&input_rr, &input_border_brush, 1.0, None);
 
             let input_text_rect = D2D_RECT_F {
                 left: input_box.left + 12.0,
-                top: input_box.top + 4.0,
+                top: input_box.top + 10.0,
                 right: input_box.right - 12.0,
-                bottom: input_box.bottom - 4.0,
+                bottom: input_box.bottom - 10.0,
             };
             let text_w = (input_text_rect.right - input_text_rect.left).max(40.0);
-            let text_h = (input_text_rect.bottom - input_text_rect.top).max(20.0);
+            let visible_h = (input_text_rect.bottom - input_text_rect.top).max(20.0);
 
-            if let Ok(input_fmt) = self.d2d.create_text_format_with_wrap(14.0, false, false, false) {
+            if let Ok(input_fmt) = d2d.create_text_format_with_wrap(14.0, false, false, true) {
+                let _ = input_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
                 if reply_input.is_empty() {
+                    *input_scroll_y = 0.0;
+                    *follow_caret = false;
                     let placeholder = to_wide(reply_placeholder(reply_src));
                     target.DrawText(
                         &placeholder,
@@ -1405,11 +2120,11 @@ impl<'a> OverlayState<'a> {
                         target.DrawLine(
                             D2D_POINT_2F {
                                 x: input_text_rect.left,
-                                y: input_box.top + 11.0,
+                                y: input_text_rect.top,
                             },
                             D2D_POINT_2F {
                                 x: input_text_rect.left,
-                                y: input_box.bottom - 11.0,
+                                y: (input_text_rect.top + 20.0).min(input_text_rect.bottom),
                             },
                             &text_brush,
                             1.5,
@@ -1418,66 +2133,102 @@ impl<'a> OverlayState<'a> {
                     }
                 } else {
                     let wide_in = to_wide(reply_input);
-                    if let Ok(layout) = self.d2d.dwrite_factory.CreateTextLayout(
+                    if let Ok(layout) = d2d.dwrite_factory.CreateTextLayout(
                         &wide_in,
                         &input_fmt,
                         text_w,
-                        text_h,
+                        4096.0,
                     ) {
-                        if reply_selected_all {
-                            let mut metrics = DWRITE_TEXT_METRICS::default();
-                            if layout.GetMetrics(&mut metrics).is_ok() {
-                                let sel_r = D2D_RECT_F {
-                                    left: input_text_rect.left,
-                                    top: input_box.top + 9.0,
-                                    right: (input_text_rect.left
-                                        + metrics.widthIncludingTrailingWhitespace)
-                                        .min(input_text_rect.right),
-                                    bottom: input_box.bottom - 9.0,
-                                };
-                                target.FillRectangle(&sel_r, &select_brush);
+                        let mut metrics = DWRITE_TEXT_METRICS::default();
+                        let total_input_h = if layout.GetMetrics(&mut metrics).is_ok() {
+                            metrics.height
+                        } else {
+                            visible_h
+                        };
+                        let max_input_scroll = (total_input_h - visible_h).max(0.0);
+
+                        let utf16_pos: u32 = reply_input
+                            .chars()
+                            .take(reply_cursor)
+                            .map(|c| c.len_utf16() as u32)
+                            .sum();
+                        let mut cx = 0.0_f32;
+                        let mut cy = 0.0_f32;
+                        let mut htm = DWRITE_HIT_TEST_METRICS::default();
+                        let has_caret_hit = layout
+                            .HitTestTextPosition(utf16_pos, false, &mut cx, &mut cy, &mut htm)
+                            .is_ok();
+                        let line_h = if has_caret_hit && htm.height > 4.0 {
+                            htm.height
+                        } else {
+                            20.0
+                        };
+
+                        if *follow_caret && has_caret_hit {
+                            if cy < *input_scroll_y {
+                                *input_scroll_y = cy;
+                            } else if cy + line_h > *input_scroll_y + visible_h {
+                                *input_scroll_y = cy + line_h - visible_h;
                             }
+                            *follow_caret = false;
+                        }
+                        *input_scroll_y = input_scroll_y.clamp(0.0, max_input_scroll);
+                        let scroll_y = *input_scroll_y;
+
+                        target.PushAxisAlignedClip(&input_text_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+                        if reply_selected_all {
+                            let sel_r = D2D_RECT_F {
+                                left: input_text_rect.left,
+                                top: input_text_rect.top,
+                                right: (input_text_rect.left
+                                    + metrics.widthIncludingTrailingWhitespace)
+                                    .min(input_text_rect.right),
+                                bottom: (input_text_rect.top + total_input_h - scroll_y)
+                                    .clamp(input_text_rect.top, input_text_rect.bottom),
+                            };
+                            target.FillRectangle(&sel_r, &select_brush);
                         }
 
                         target.DrawTextLayout(
                             D2D_POINT_2F {
                                 x: input_text_rect.left,
-                                y: input_text_rect.top,
+                                y: input_text_rect.top - scroll_y,
                             },
                             &layout,
                             &text_brush,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE,
                         );
 
-                        if caret_visible {
-                            let utf16_pos: u32 = reply_input
-                                .chars()
-                                .take(reply_cursor)
-                                .map(|c| c.len_utf16() as u32)
-                                .sum();
-                            let mut cx = 0.0_f32;
-                            let mut cy = 0.0_f32;
-                            let mut htm = DWRITE_HIT_TEST_METRICS::default();
-                            if layout
-                                .HitTestTextPosition(utf16_pos, false, &mut cx, &mut cy, &mut htm)
-                                .is_ok()
-                            {
-                                let caret_x = (input_text_rect.left + cx).min(input_text_rect.right);
-                                target.DrawLine(
-                                    D2D_POINT_2F {
-                                        x: caret_x,
-                                        y: input_box.top + 11.0,
-                                    },
-                                    D2D_POINT_2F {
-                                        x: caret_x,
-                                        y: input_box.bottom - 11.0,
-                                    },
-                                    &text_brush,
-                                    1.5,
-                                    None,
-                                );
-                            }
+                        if caret_visible && has_caret_hit {
+                            let caret_x = (input_text_rect.left + cx).min(input_text_rect.right);
+                            let caret_top = input_text_rect.top + cy - scroll_y;
+                            let caret_bottom = caret_top + line_h;
+                            target.DrawLine(
+                                D2D_POINT_2F {
+                                    x: caret_x,
+                                    y: caret_top,
+                                },
+                                D2D_POINT_2F {
+                                    x: caret_x,
+                                    y: caret_bottom,
+                                },
+                                &text_brush,
+                                1.5,
+                                None,
+                            );
                         }
+
+                        target.PopAxisAlignedClip();
+
+                        Self::draw_scrollbar_thumb(
+                            target,
+                            input_box,
+                            total_input_h,
+                            visible_h,
+                            scroll_y,
+                            &scroll_brush,
+                        );
                     }
                 }
             }
@@ -1490,141 +2241,184 @@ impl<'a> OverlayState<'a> {
                     radiusY: 8.0,
                 };
                 target.FillRoundedRectangle(&out_rr, &box_brush);
-                target.DrawRoundedRectangle(&out_rr, &border_brush, 1.0, None);
+                target.DrawRoundedRectangle(&out_rr, &inner_border_brush, 1.0, None);
 
-                let out_text_w = (speak_btn.left - 10.0 - (output_box.left + 12.0)).max(60.0);
-                let out_text_h = (output_box.bottom - output_box.top - 16.0).max(24.0);
-                let mut roman_top = output_box.top + 32.0;
+                let out_clip_rect = D2D_RECT_F {
+                    left: output_box.left + 12.0,
+                    top: output_box.top + 8.0,
+                    right: speak_btn.left - 10.0,
+                    bottom: output_box.bottom - 8.0,
+                };
+                let out_text_w = (out_clip_rect.right - out_clip_rect.left).max(60.0);
+                let visible_out_h = (out_clip_rect.bottom - out_clip_rect.top).max(20.0);
 
-                if let Ok(out_fmt) = self.d2d.create_text_format(13.5, false, false) {
-                    let _ = out_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-                    let wide_out = to_wide(reply_output);
-                    if let Ok(out_layout) = self.d2d.dwrite_factory.CreateTextLayout(
-                        &wide_out,
-                        &out_fmt,
-                        out_text_w,
-                        out_text_h,
-                    ) {
-                        let mut metrics = DWRITE_TEXT_METRICS::default();
-                        if out_layout.GetMetrics(&mut metrics).is_ok() {
-                            roman_top = (output_box.top + 10.0 + metrics.height + 4.0)
-                                .min(output_box.bottom - 24.0);
-                        }
-                        target.DrawTextLayout(
-                            D2D_POINT_2F {
-                                x: output_box.left + 12.0,
-                                y: output_box.top + 10.0,
-                            },
-                            &out_layout,
-                            &text_brush,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        );
-                    }
-                }
+                let out_layout = d2d
+                    .create_text_format(13.5, false, false)
+                    .ok()
+                    .and_then(|fmt| {
+                        let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                        let wide = to_wide(reply_output);
+                        d2d.dwrite_factory
+                            .CreateTextLayout(&wide, &fmt, out_text_w, 4096.0)
+                            .ok()
+                    });
+                let out_h = out_layout
+                    .as_ref()
+                    .and_then(|l| {
+                        let mut m = DWRITE_TEXT_METRICS::default();
+                        l.GetMetrics(&mut m).ok().map(|_| m.height)
+                    })
+                    .unwrap_or(22.0);
 
-                if let Some(rm) = reply_romanization {
-                    let rm_rect = D2D_RECT_F {
-                        left: output_box.left + 12.0,
-                        top: roman_top,
-                        right: speak_btn.left - 10.0,
-                        bottom: output_box.bottom - 6.0,
-                    };
-                    if let Ok(rm_fmt) = self.d2d.create_text_format_styled(
+                let rm_layout = reply_romanization.and_then(|rm| {
+                    d2d.create_text_format_styled(
                         12.0,
                         false,
                         false,
                         true,
                         DWRITE_FONT_STYLE_ITALIC,
-                    ) {
-                        let _ = rm_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-                        let wide_rm = to_wide(rm);
-                        target.DrawText(
-                            &wide_rm,
-                            &rm_fmt,
-                            &rm_rect,
-                            &muted_brush,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                        );
-                    }
-                }
+                    )
+                    .ok()
+                    .and_then(|fmt| {
+                        let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                        let wide = to_wide(rm);
+                        d2d.dwrite_factory
+                            .CreateTextLayout(&wide, &fmt, out_text_w, 4096.0)
+                            .ok()
+                    })
+                });
+                let rm_h = rm_layout
+                    .as_ref()
+                    .and_then(|l| {
+                        let mut m = DWRITE_TEXT_METRICS::default();
+                        l.GetMetrics(&mut m).ok().map(|_| m.height + 6.0)
+                    })
+                    .unwrap_or(0.0);
 
+                let total_out_h = out_h + rm_h;
+                let max_out_scroll = (total_out_h - visible_out_h).max(0.0);
+                *output_scroll_y = output_scroll_y.clamp(0.0, max_out_scroll);
+                let out_scroll = *output_scroll_y;
+
+                target.PushAxisAlignedClip(&out_clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                if let Some(ref layout) = out_layout {
+                    target.DrawTextLayout(
+                        D2D_POINT_2F {
+                            x: out_clip_rect.left,
+                            y: out_clip_rect.top - out_scroll,
+                        },
+                        layout,
+                        &text_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    );
+                }
+                if let Some(ref r_layout) = rm_layout {
+                    target.DrawTextLayout(
+                        D2D_POINT_2F {
+                            x: out_clip_rect.left,
+                            y: out_clip_rect.top + out_h + 6.0 - out_scroll,
+                        },
+                        r_layout,
+                        &muted_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    );
+                }
+                target.PopAxisAlignedClip();
+
+                Self::draw_scrollbar_thumb(
+                    target,
+                    output_box,
+                    total_out_h,
+                    visible_out_h,
+                    out_scroll,
+                    &scroll_brush,
+                );
+
+                let tts_enabled = crate::tts::is_tts_supported(reply_output);
                 let speak_rr = D2D1_ROUNDED_RECT {
                     rect: speak_btn,
-                    radiusX: 6.0,
-                    radiusY: 6.0,
+                    radiusX: 8.0,
+                    radiusY: 8.0,
                 };
                 target.FillRoundedRectangle(
                     &speak_rr,
-                    if point_in_rect(hover_pos.0, hover_pos.1, speak_btn) {
-                        &hover_brush
+                    if tts_enabled && point_in_rect(hover_pos.0, hover_pos.1, speak_btn) {
+                        &copy_hover_brush
                     } else {
-                        &box_brush
+                        &copy_bg_brush
                     },
                 );
-                target.DrawRoundedRectangle(&speak_rr, &border_brush, 1.0, None);
-                if let Ok(btn_fmt) = self.d2d.create_text_format(13.0, false, true) {
-                    let speak_lbl = to_wide("🔊");
-                    target.DrawText(
-                        &speak_lbl,
-                        &btn_fmt,
-                        &speak_btn,
-                        &text_brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                }
+                target.DrawRoundedRectangle(&speak_rr, &copy_border_brush, 1.0, None);
+                Self::draw_speaker_icon(
+                    &d2d._d2d_factory,
+                    target,
+                    speak_btn,
+                    if tts_enabled {
+                        &text_brush
+                    } else {
+                        &muted_brush
+                    },
+                    tts_enabled,
+                );
 
+                let copy_hovered = point_in_rect(hover_pos.0, hover_pos.1, copy_btn);
                 let copy_rr = D2D1_ROUNDED_RECT {
                     rect: copy_btn,
-                    radiusX: 6.0,
-                    radiusY: 6.0,
+                    radiusX: 8.0,
+                    radiusY: 8.0,
                 };
-                target.FillRoundedRectangle(
-                    &copy_rr,
-                    if point_in_rect(hover_pos.0, hover_pos.1, copy_btn) {
-                        &hover_brush
-                    } else {
-                        &select_brush
-                    },
-                );
-                target.DrawRoundedRectangle(&copy_rr, &border_brush, 1.0, None);
-                if let Ok(btn_fmt) = self.d2d.create_text_format(12.0, true, true) {
-                    let copy_lbl = to_wide("Copy");
+                let (copy_fill, copy_border, copy_fg) = if reply_copied {
+                    (
+                        if copy_hovered {
+                            &copied_hover_brush
+                        } else {
+                            &copied_bg_brush
+                        },
+                        &copied_border_brush,
+                        &green_brush,
+                    )
+                } else {
+                    (
+                        if copy_hovered {
+                            &copy_hover_brush
+                        } else {
+                            &copy_bg_brush
+                        },
+                        &copy_border_brush,
+                        &text_brush,
+                    )
+                };
+                target.FillRoundedRectangle(&copy_rr, copy_fill);
+                target.DrawRoundedRectangle(&copy_rr, copy_border, 1.0, None);
+
+                let cy = (copy_btn.top + copy_btn.bottom) * 0.5;
+                let (group_w, label) = if reply_copied {
+                    (58.0, "Copied")
+                } else {
+                    (46.0, "Copy")
+                };
+                let group_left = (copy_btn.left + copy_btn.right - group_w) * 0.5;
+                if reply_copied {
+                    Self::draw_checkmark_icon(target, group_left + 5.0, cy, copy_fg);
+                } else {
+                    Self::draw_copy_icon(target, group_left + 5.0, cy, copy_fg);
+                }
+                if let Ok(btn_fmt) = d2d.create_text_format(12.0, true, false) {
+                    let copy_text_rect = D2D_RECT_F {
+                        left: group_left + 14.0,
+                        top: copy_btn.top,
+                        right: copy_btn.right - 2.0,
+                        bottom: copy_btn.bottom,
+                    };
+                    let copy_lbl = to_wide(label);
                     target.DrawText(
                         &copy_lbl,
                         &btn_fmt,
-                        &copy_btn,
-                        &text_brush,
+                        &copy_text_rect,
+                        copy_fg,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
                     );
-                }
-
-                if reply_copied || reply_is_offline {
-                    let status_rect = D2D_RECT_F {
-                        left: speak_btn.left - 8.0,
-                        top: copy_btn.bottom + 4.0,
-                        right: copy_btn.right,
-                        bottom: output_box.bottom - 6.0,
-                    };
-                    let status_str = match (reply_is_offline, reply_copied) {
-                        (true, true) => "[Offline] ✓ Copied",
-                        (true, false) => "[Offline]",
-                        (false, true) => "✓ Copied",
-                        (false, false) => "",
-                    };
-                    if let Ok(st_fmt) = self.d2d.create_text_format(11.0, true, true) {
-                        let st_w = to_wide(status_str);
-                        target.DrawText(
-                            &st_w,
-                            &st_fmt,
-                            &status_rect,
-                            if reply_copied { &green_brush } else { &muted_brush },
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                        );
-                    }
                 }
             }
 
@@ -1662,7 +2456,7 @@ impl<'a> OverlayState<'a> {
                     target.FillRoundedRectangle(&container_rr, &bg_brush);
                     target.DrawRoundedRectangle(&container_rr, &border_brush, 1.0, None);
                 }
-                if let Ok(item_fmt) = self.d2d.create_text_format(13.0, false, false) {
+                if let Ok(item_fmt) = d2d.create_text_format(13.0, false, false) {
                     for ((label, is_selected), rect) in reply_items.iter().zip(rects.iter()) {
                         if *is_selected {
                             let rr = D2D1_ROUNDED_RECT {
@@ -1743,6 +2537,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     pill_offset,
                     dragging_pill,
                     reply_open,
+                    reply_input,
                     reply_output,
                     reply_romanization,
                     ..
@@ -1758,13 +2553,20 @@ unsafe extern "system" fn overlay_wnd_proc(
                             || point_in_rect(hx, hy, ketik_btn);
                         let over_pill_drag = point_in_rect(hx, hy, pill) && !over_pill_btn;
                         let mut over_panel_drag = false;
+                        let mut over_disabled_speak = false;
                         if *reply_open {
-                            let (panel, reply_src_btn, swap_btn, reply_dst_btn, _, _, _, _) =
+                            let (input_h, output_h) = state.quick_reply_heights(
+                                *monitor_rect,
+                                reply_input,
+                                reply_output,
+                                reply_romanization.as_deref(),
+                            );
+                            let (panel, reply_src_btn, swap_btn, reply_dst_btn, _, speak_btn, _, _) =
                                 OverlayState::quick_reply_layout(
                                     *monitor_rect,
                                     *pill_offset,
-                                    !reply_output.is_empty(),
-                                    reply_romanization.is_some(),
+                                    input_h,
+                                    output_h,
                                 );
                             let over_header_btn = point_in_rect(hx, hy, reply_src_btn)
                                 || point_in_rect(hx, hy, swap_btn)
@@ -1772,8 +2574,11 @@ unsafe extern "system" fn overlay_wnd_proc(
                             over_panel_drag = point_in_rect(hx, hy, panel)
                                 && hy <= panel.top + 42.0
                                 && !over_header_btn;
+                            over_disabled_speak = !reply_output.is_empty()
+                                && !crate::tts::is_tts_supported(reply_output)
+                                && point_in_rect(hx, hy, speak_btn);
                         }
-                        if over_pill_drag || over_panel_drag {
+                        if over_pill_drag || over_panel_drag || over_disabled_speak {
                             IDC_ARROW
                         } else if state.is_over_ui(hx, hy) {
                             IDC_HAND
@@ -1809,6 +2614,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 reply_input,
                 reply_cursor,
                 reply_selected_all,
+                follow_caret,
                 reply_copied,
                 caret_visible,
                 ..
@@ -1825,6 +2631,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                             let byte_idx = char_to_byte_idx(reply_input, *reply_cursor);
                             reply_input.insert(byte_idx, ch);
                             *reply_cursor += 1;
+                            *follow_caret = true;
                             *reply_copied = false;
                             *caret_visible = true;
                             state.paint();
@@ -1869,12 +2676,16 @@ unsafe extern "system" fn overlay_wnd_proc(
 
             if let OverlayMode::Select {
                 offline_mode,
+                gemini_api_key,
                 reply_open,
                 reply_src,
                 reply_dst,
                 reply_input,
                 reply_cursor,
                 reply_selected_all,
+                input_scroll_y,
+                output_scroll_y,
+                follow_caret,
                 reply_output,
                 reply_romanization,
                 reply_copied,
@@ -1885,20 +2696,34 @@ unsafe extern "system" fn overlay_wnd_proc(
             {
                 if *reply_open {
                     let ctrl_down = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                    let shift_down = GetKeyState(VK_SHIFT.0 as i32) < 0;
                     let mut handled = true;
 
-                    if vk == VK_RETURN.0 {
+                    if vk == VK_RETURN.0 && shift_down {
+                        if *reply_selected_all {
+                            reply_input.clear();
+                            *reply_cursor = 0;
+                            *reply_selected_all = false;
+                        }
+                        let byte_idx = char_to_byte_idx(reply_input, *reply_cursor);
+                        reply_input.insert(byte_idx, '\n');
+                        *reply_cursor += 1;
+                        *follow_caret = true;
+                        *reply_copied = false;
+                    } else if vk == VK_RETURN.0 {
                         if !reply_input.trim().is_empty() {
                             match crate::translate::translate_by_codes(
                                 reply_input,
                                 reply_src,
                                 reply_dst,
                                 *offline_mode,
+                                gemini_api_key.as_deref(),
                             ) {
                                 Ok(res) => {
                                     *reply_output = res.translated_text;
                                     *reply_romanization = res.romanization;
                                     *reply_is_offline = res.is_offline;
+                                    *output_scroll_y = 0.0;
                                     *reply_copied = !reply_output.is_empty()
                                         && crate::clipboard::set_text(reply_output).is_ok();
                                 }
@@ -1906,6 +2731,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                                     *reply_output = format!("Error: {err}");
                                     *reply_romanization = None;
                                     *reply_is_offline = false;
+                                    *output_scroll_y = 0.0;
                                     *reply_copied = false;
                                 }
                             }
@@ -1915,46 +2741,58 @@ unsafe extern "system" fn overlay_wnd_proc(
                             reply_input.clear();
                             *reply_cursor = 0;
                             *reply_selected_all = false;
+                            *input_scroll_y = 0.0;
                             *reply_copied = false;
                         } else if *reply_cursor > 0 {
                             *reply_cursor -= 1;
                             let byte_idx = char_to_byte_idx(reply_input, *reply_cursor);
                             reply_input.remove(byte_idx);
+                            if reply_input.is_empty() {
+                                *input_scroll_y = 0.0;
+                            }
                             *reply_copied = false;
                         }
+                        *follow_caret = true;
                     } else if vk == VK_DELETE.0 {
                         if *reply_selected_all {
                             reply_input.clear();
                             *reply_cursor = 0;
                             *reply_selected_all = false;
+                            *input_scroll_y = 0.0;
                             *reply_copied = false;
                         } else if *reply_cursor < reply_input.chars().count() {
                             let byte_idx = char_to_byte_idx(reply_input, *reply_cursor);
                             reply_input.remove(byte_idx);
+                            if reply_input.is_empty() {
+                                *input_scroll_y = 0.0;
+                            }
                             *reply_copied = false;
                         }
+                        *follow_caret = true;
                     } else if vk == VK_LEFT.0 {
                         *reply_selected_all = false;
                         *reply_cursor = reply_cursor.saturating_sub(1);
+                        *follow_caret = true;
                     } else if vk == VK_RIGHT.0 {
                         *reply_selected_all = false;
                         let max_c = reply_input.chars().count();
                         *reply_cursor = (*reply_cursor + 1).min(max_c);
+                        *follow_caret = true;
                     } else if vk == VK_HOME.0 {
                         *reply_selected_all = false;
                         *reply_cursor = 0;
+                        *follow_caret = true;
                     } else if vk == VK_END.0 {
                         *reply_selected_all = false;
                         *reply_cursor = reply_input.chars().count();
+                        *follow_caret = true;
                     } else if ctrl_down && vk == b'A' as u16 {
                         *reply_selected_all = !reply_input.is_empty();
                         *reply_cursor = reply_input.chars().count();
+                        *follow_caret = true;
                     } else if ctrl_down && vk == b'V' as u16 {
                         if let Some(pasted) = crate::clipboard::get_text() {
-                            let sanitized: String = pasted
-                                .chars()
-                                .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
-                                .collect();
+                            let sanitized = pasted.replace("\r\n", "\n").replace('\r', "\n");
                             if *reply_selected_all {
                                 reply_input.clear();
                                 *reply_cursor = 0;
@@ -1963,6 +2801,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                             let byte_idx = char_to_byte_idx(reply_input, *reply_cursor);
                             reply_input.insert_str(byte_idx, &sanitized);
                             *reply_cursor += sanitized.chars().count();
+                            *follow_caret = true;
                             *reply_copied = false;
                         }
                     } else if ctrl_down && vk == b'C' as u16 {
@@ -2023,6 +2862,23 @@ unsafe extern "system" fn overlay_wnd_proc(
             let xf = x as f32;
             let yf = y as f32;
 
+            let (input_h, output_h) = match &state.mode {
+                OverlayMode::Select {
+                    monitor_rect,
+                    reply_input,
+                    reply_output,
+                    reply_romanization,
+                    ..
+                } => OverlayState::quick_reply_heights_for_d2d(
+                    &state.d2d,
+                    *monitor_rect,
+                    reply_input,
+                    reply_output,
+                    reply_romanization.as_deref(),
+                ),
+                OverlayMode::InPlace { .. } => (42.0, 0.0),
+            };
+
             match &mut state.mode {
                 OverlayMode::InPlace { done, .. } => {
                     *done = true;
@@ -2043,6 +2899,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     reply_open,
                     reply_src,
                     reply_dst,
+                    reply_input: _,
                     reply_selected_all,
                     reply_output,
                     reply_romanization,
@@ -2064,8 +2921,8 @@ unsafe extern "system" fn overlay_wnd_proc(
                     ) = OverlayState::quick_reply_layout(
                         *monitor_rect,
                         *pill_offset,
-                        !reply_output.is_empty(),
-                        reply_romanization.is_some(),
+                        input_h,
+                        output_h,
                     );
 
                     // Check dropdown items first if open
@@ -2176,11 +3033,13 @@ unsafe extern "system" fn overlay_wnd_proc(
                             }
                         } else if !reply_output.is_empty() && point_in_rect(xf, yf, speak_btn) {
                             *dropdown = ActiveDropdown::None;
-                            crate::tts::speak_async(
-                                reply_output.clone(),
-                                reply_dst.clone(),
-                                *offline_mode,
-                            );
+                            if crate::tts::is_tts_supported(reply_output) {
+                                crate::tts::speak_async(
+                                    reply_output.clone(),
+                                    reply_dst.clone(),
+                                    *offline_mode,
+                                );
+                            }
                         } else if !reply_output.is_empty() && point_in_rect(xf, yf, copy_btn) {
                             *dropdown = ActiveDropdown::None;
                             *reply_copied = crate::clipboard::set_text(reply_output).is_ok();
@@ -2228,6 +3087,66 @@ unsafe extern "system" fn overlay_wnd_proc(
                     SetCapture(hwnd);
                     return LRESULT(0);
                 }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as u16 as i16) as f32 / 120.0;
+            let (sx, sy) = lparam_to_xy(lparam);
+            let mut pt = POINT { x: sx, y: sy };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let px = pt.x as f32;
+            let py = pt.y as f32;
+
+            let mut need_paint = false;
+            let (input_h, output_h) = match &state.mode {
+                OverlayMode::Select {
+                    reply_open: true,
+                    monitor_rect,
+                    reply_input,
+                    reply_output,
+                    reply_romanization,
+                    ..
+                } => OverlayState::quick_reply_heights_for_d2d(
+                    &state.d2d,
+                    *monitor_rect,
+                    reply_input,
+                    reply_output,
+                    reply_romanization.as_deref(),
+                ),
+                _ => (42.0, 0.0),
+            };
+
+            if let OverlayMode::Select {
+                reply_open: true,
+                monitor_rect,
+                pill_offset,
+                input_scroll_y,
+                output_scroll_y,
+                follow_caret,
+                reply_output,
+                ..
+            } = &mut state.mode
+            {
+                let (_panel, _, _, _, input_box, _, _, output_box) =
+                    OverlayState::quick_reply_layout(
+                        *monitor_rect,
+                        *pill_offset,
+                        input_h,
+                        output_h,
+                    );
+                if point_in_rect(px, py, input_box) {
+                    *input_scroll_y = (*input_scroll_y - delta * 36.0).max(0.0);
+                    *follow_caret = false;
+                    need_paint = true;
+                } else if !reply_output.is_empty() && point_in_rect(px, py, output_box) {
+                    *output_scroll_y = (*output_scroll_y - delta * 36.0).max(0.0);
+                    need_paint = true;
+                }
+            }
+
+            if need_paint {
+                state.paint();
             }
             LRESULT(0)
         }
@@ -2411,12 +3330,14 @@ pub fn select_region_with_languages(
     initial_source: SourceLanguage,
     initial_target: &str,
     offline_mode: bool,
+    gemini_api_key: Option<&str>,
 ) -> Result<Option<RegionSelection>, String> {
     let monitor_rect = active_monitor_local_rect(snapshot);
     let mode = OverlayMode::Select {
         source: initial_source,
         target: initial_target.to_string(),
         offline_mode,
+        gemini_api_key: gemini_api_key.map(|s| s.to_string()),
         dropdown: ActiveDropdown::None,
         dragging: false,
         drag_start: (0, 0),
@@ -2433,6 +3354,9 @@ pub fn select_region_with_languages(
         reply_input: String::new(),
         reply_cursor: 0,
         reply_selected_all: false,
+        input_scroll_y: 0.0,
+        output_scroll_y: 0.0,
+        follow_caret: false,
         reply_output: String::new(),
         reply_romanization: None,
         reply_copied: false,
@@ -2722,6 +3646,8 @@ mod tests {
     fn reply_placeholder_matches_all_supported_languages() {
         assert_eq!(reply_placeholder("id"), "Ketik teks di sini...");
         assert_eq!(reply_placeholder("en"), "Type text here...");
+        assert_eq!(reply_placeholder("en-slang"), "Type text here...");
+        assert_eq!(reply_placeholder("en-s"), "Type text here...");
         assert_eq!(reply_placeholder("auto"), "Type text here...");
         assert_eq!(reply_placeholder("ja"), "ここにテキストを入力...");
         assert_eq!(reply_placeholder("zh-CN"), "在此输入文本...");

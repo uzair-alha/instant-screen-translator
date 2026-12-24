@@ -89,6 +89,7 @@ mod tests {
                 label: "Ctrl + Shift + Q".to_string(),
             },
             offline_mode: true,
+            gemini_api_key: Some("test-key".to_string()),
         };
 
         save_config_to(&file, &cfg).expect("save should succeed");
